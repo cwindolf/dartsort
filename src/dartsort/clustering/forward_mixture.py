@@ -1,15 +1,39 @@
 import math
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
+import h5py
 import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.spatial import KDTree
 from torch import Tensor
 
-from ..util.drift_util import combine_shifted_geometries, superres_registered_geometry
-from ..util.interpolation_util import SpikeNeighborhoods
+from ..util.data_util import DARTsortSorting, get_tpca
+from ..util.drift_util import (
+    combine_shifted_geometries,
+    get_stable_channels,
+    superres_registered_geometry,
+)
+from ..util.internal_config import ClusteringFeaturesConfig, RefinementConfig
+from ..util.interpolation_util import SpikeNeighborhoods, pad_geom
+from ..util.motion import MotionInfo
+from ..util.noise_util import KroneckerNoise
+from ..util.py_util import databag, panic
 from ..util.torch_util import BModule
+from .cluster_util import decrumb
+from .mixture import (
+    NeighborhoodCovariance,
+    StreamingSpikeData,
+    TruncatedSpikeData,
+    _pick_search_size,
+    _pinned_copy,
+    _whiten_and_noise_score,
+    noise_huber_quantile,
+    train_val_split,
+)
+
+if TYPE_CHECKING:
+    from ..transform.temporal_pca import BaseTemporalPCA
 
 
 def matern_nu1(r: Tensor, kernel_length_scale_um: float) -> Tensor:
@@ -248,3 +272,242 @@ class NeighborhoodMaternKernel(BModule):
         phase_bin = torch.bucketize(drift_phases, edges[1:-1], right=True)
         phase_bin_position = (drift_phases - edges[phase_bin]) * self.kernel_phase_bins
         return phase_bin, phase_bin_position
+
+
+@databag
+class ForwardDatasets:
+    noise: KroneckerNoise
+    probe_neighbs: SpikeNeighborhoods
+    probe_neighb_cov: NeighborhoodCovariance
+    drift_neighbs: DriftNeighborhoods
+    train_data: TruncatedSpikeData
+    val_data: TruncatedSpikeData | None
+    full_data: StreamingSpikeData
+    train_ixs: Tensor
+    val_ixs: Tensor
+
+
+def get_forward_datasets(
+    *,
+    sorting: DARTsortSorting,
+    motion: MotionInfo,
+    tpca: "BaseTemporalPCA | None",
+    clustering_features_cfg: ClusteringFeaturesConfig,
+    refinement_cfg: RefinementConfig,
+    device: torch.device,
+    rg: int | np.random.Generator,
+) -> ForwardDatasets:
+    """Analogy to get_truncated_datasets
+
+    TODO: figure out how to merge these functions. Document this one or the merged thing.
+
+    This one is basically the same as the other one but it keeps everything on the original
+    drifting probe and stores phases and other forward model stuff.
+    """
+    rg = np.random.default_rng(rg)
+    rank = clustering_features_cfg.feature_rank
+    geom = motion.geom
+    channel_index = sorting.channel_index
+    channels = sorting.channels
+
+    # get pitch shifts and stable srgeom / original probe neighborhoods
+    probe_disp, n_pitches_shift = motion.pitch_shifts(
+        sorting=sorting, motion_depth_mode=clustering_features_cfg.motion_depth_mode
+    )
+    drift_phases = torch.from_numpy(probe_disp / motion.pitch - n_pitches_shift)
+    drift_phases = drift_phases.to(device=device, dtype=torch.float32)
+    _, stable_neighborhoods, stable_neighb_ids = get_stable_channels(
+        motion=motion,
+        channels=channels,
+        channel_index=channel_index,
+        n_pitches_shift=n_pitches_shift,
+        device=device,
+    )[:3]
+    stable_neighbs = SpikeNeighborhoods(
+        n_channels=motion.rgeom.shape[0],
+        neighborhood_ids=stable_neighb_ids,
+        neighborhoods=stable_neighborhoods,
+        device=device,
+    )
+    del stable_neighborhoods, stable_neighb_ids
+    probe_neighbs = SpikeNeighborhoods.from_channels(
+        torch.from_numpy(channel_index[channels]), n_channels=len(geom), device=device
+    )
+    drift_neighbs, drift_neighb_ids = DriftNeighborhoods.from_spikes(
+        stable_neighb_ids=stable_neighbs.b.neighborhood_ids,
+        probe_neighb_ids=probe_neighbs.b.neighborhood_ids,
+        n_pitches_shift=torch.from_numpy(n_pitches_shift).to(device, torch.long),
+        n_stable_neighbs=stable_neighbs.n_neighborhoods,
+        n_probe_neighbs=probe_neighbs.n_neighborhoods,
+    )
+
+    # estimate noise on the original probe neighborhoods
+    if tpca is None:
+        tpca = get_tpca(sorting)
+    assert tpca is not None
+    tpca = tpca.to(device)
+    assert sorting.parent_h5_path is not None
+    with h5py.File(sorting.parent_h5_path, "r", locking=False) as h5:
+        resid_snips = torch.from_numpy(h5["residual"][: h5["n_residuals"][()]])
+    if tpca.temporal_slice is not None:
+        resid_snips = resid_snips[:, tpca.temporal_slice]
+    resid_snips = resid_snips.to(device=device, dtype=tpca.b.components.dtype)
+    resid_snips = tpca.force_embed(resid_snips)[:, :rank]
+    noise = KroneckerNoise.estimate(
+        resid_snips,
+        cov_kind=refinement_cfg.cov_kind,
+        zero_radius=refinement_cfg.cov_radius,
+    )
+    del resid_snips
+    noise.to(device=device)
+    probe_neighb_cov = NeighborhoodCovariance.from_noise_and_neighborhoods(
+        prgeom=pad_geom(geom, device=device),
+        noise=noise,
+        neighborhoods=probe_neighbs,
+        neighb_overlap=refinement_cfg.neighb_overlap,
+        huber_quantile=noise_huber_quantile(refinement_cfg),
+    )
+    assert torch.equal(probe_neighb_cov.b.obs_ix, probe_neighbs.b.neighborhoods)
+
+    x0 = getattr(sorting, clustering_features_cfg.pca_dataset_name)
+    x0 = torch.from_numpy(np.asarray(x0))
+    assert x0.shape[0] == len(channels)
+    assert x0.shape[1] >= rank
+    assert x0.shape[2] == channel_index.shape[1]
+    x0 = x0[:, :rank].nan_to_num().reshape(len(channels), -1)
+
+    train_ixs, val_ixs, train_weights, val_weights = train_val_split(
+        sorting=sorting,
+        neighborhood_ids=stable_neighbs.b.neighborhood_ids,
+        refinement_cfg=refinement_cfg,
+        rg=rg,
+    )
+    # order train spikes by drift neighborhood
+    # this is v important! some reductions would take a ton of memory and be
+    # quite slow if they didn't hit only a few neighborhoods at a time. this
+    # sorting makes that happen.
+    train_order = drift_neighb_ids.numpy(force=True)[train_ixs.numpy()]
+    train_order = torch.from_numpy(np.argsort(train_order, kind="stable"))
+    train_ixs = train_ixs[train_order]
+    if train_weights is not None:
+        train_weights = train_weights[train_order]
+    del train_order, drift_neighb_ids
+
+    sorting = decrumb(sorting, min_size=refinement_cfg.min_count, flatten=True)
+    assert sorting.n_units
+    assert sorting.labels is not None
+    labels = torch.from_numpy(sorting.labels).to(device)
+    n_candidates, n_search, n_explore, max_candidates, max_search, max_explore = (
+        _pick_search_size(n_units=sorting.n_units, refinement_cfg=refinement_cfg)
+    )
+    if refinement_cfg.spike_storage == "device":
+        pin = False
+    elif refinement_cfg.spike_storage == "cpu":
+        pin = device.type != "cpu"
+    else:
+        panic(refinement_cfg.spike_storage)
+
+    full_data = StreamingSpikeData(
+        n_candidates=n_candidates,
+        max_n_candidates=max_candidates,
+        x=x0,
+        neighborhoods=stable_neighbs,
+        device=device,
+        batch_size=refinement_cfg.eval_batch_size,
+        neighb_cov=probe_neighb_cov,
+        probe_neighb_ids=probe_neighbs.b.neighborhood_ids,
+        drift_phases=drift_phases,
+    )
+
+    train_x = x0[train_ixs].to(device)
+    _t_whitenedx, _t_noise_logliks = _whiten_and_noise_score(
+        x=train_x,
+        neighborhoods=probe_neighbs.slice(train_ixs),
+        neighb_cov=probe_neighb_cov,
+    )
+    _t_probe_neighb_ids = probe_neighbs.b.neighborhood_ids[train_ixs]
+    _t_drift_phases = drift_phases[train_ixs]
+    if pin:
+        _t_whitenedx = _pinned_copy(_t_whitenedx)
+        _t_noise_logliks = _pinned_copy(_t_noise_logliks)
+        _t_probe_neighb_ids = _pinned_copy(_t_probe_neighb_ids)
+        _t_drift_phases = _pinned_copy(_t_drift_phases)
+    train_data = TruncatedSpikeData.initialize_from_labels(
+        n_candidates=n_candidates,
+        n_search=n_search,
+        n_explore=n_explore,
+        max_n_candidates=max_candidates,
+        max_n_search=max_search,
+        max_n_explore=max_explore,
+        search_adj=refinement_cfg.search_adj,
+        dense_slice_size_per_unit=refinement_cfg.n_spikes_fit,
+        labels=labels[train_ixs],
+        x=train_x,
+        sample_weights=None if train_weights is None else train_weights.to(device),
+        neighborhoods=stable_neighbs.slice(train_ixs),
+        neighb_cov=probe_neighb_cov,
+        neighb_overlap=refinement_cfg.neighb_overlap,
+        explore_neighb_steps=refinement_cfg.explore_neighb_steps,
+        seed=rg,
+        batch_size=refinement_cfg.train_batch_size,
+        whitenedx=_t_whitenedx,
+        noise_logliks=_t_noise_logliks,
+        probe_neighb_ids=_t_probe_neighb_ids,
+        drift_phases=_t_drift_phases,
+    )
+    del train_x, _t_whitenedx, _t_noise_logliks, _t_probe_neighb_ids, _t_drift_phases
+
+    val_data = None
+    if refinement_cfg.hold_out_criterion:
+        val_n_candidates = min(
+            sorting.n_units, max(refinement_cfg.merge_group_size, n_candidates)
+        )
+        val_x = x0[val_ixs].to(device)
+        _v_whitenedx, _v_noise_logliks = _whiten_and_noise_score(
+            x=val_x,
+            neighborhoods=probe_neighbs.slice(val_ixs),
+            neighb_cov=probe_neighb_cov,
+        )
+        _v_probe_neighb_ids = probe_neighbs.b.neighborhood_ids[val_ixs]
+        _v_drift_phases = drift_phases[val_ixs]
+        if pin:
+            _v_whitenedx = _pinned_copy(_v_whitenedx)
+            _v_noise_logliks = _pinned_copy(_v_noise_logliks)
+            _v_probe_neighb_ids = _pinned_copy(_v_probe_neighb_ids)
+            _v_drift_phases = _pinned_copy(_v_drift_phases)
+        val_data = TruncatedSpikeData.initialize_from_labels(
+            n_candidates=val_n_candidates,
+            n_search=n_search,
+            n_explore=0,
+            max_n_candidates=max(val_n_candidates, max_candidates),
+            max_n_search=max_search,
+            max_n_explore=0,
+            dense_slice_size_per_unit=refinement_cfg.n_spikes_fit,
+            labels=labels[val_ixs],
+            explore_neighb_steps=0,
+            x=val_x,
+            neighborhoods=stable_neighbs.slice(val_ixs),
+            sample_weights=None if val_weights is None else val_weights.to(device),
+            neighb_cov=probe_neighb_cov,
+            seed=rg,
+            batch_size=refinement_cfg.eval_batch_size,
+            allow_gaps=True,
+            whitenedx=_v_whitenedx,
+            noise_logliks=_v_noise_logliks,
+            probe_neighb_ids=_v_probe_neighb_ids,
+            drift_phases=_v_drift_phases,
+        )
+        del val_x, _v_whitenedx, _v_noise_logliks, _v_probe_neighb_ids, _v_drift_phases
+
+    forward_datasets = ForwardDatasets(
+        noise=noise,
+        probe_neighbs=probe_neighbs,
+        probe_neighb_cov=probe_neighb_cov,
+        drift_neighbs=drift_neighbs,
+        train_data=train_data,
+        val_data=val_data,
+        full_data=full_data,
+        train_ixs=train_ixs,
+        val_ixs=val_ixs,
+    )
+    return forward_datasets
