@@ -109,7 +109,7 @@ class MixtureVisData:
             inu_train = rg.choice(inu_train, size=count, replace=False)
             inu_train.sort()
 
-        neighb_ids = self.train_data.neighborhood_ids[inu_train].cpu()
+        neighb_ids = self.train_data.stable_neighb_ids[inu_train].cpu()
         chans = self.tmm.neighb_cov.b.obs_ix.cpu()[neighb_ids]
         return inu_train, chans.numpy(force=True)
 
@@ -861,7 +861,7 @@ class CovarianceView(MixtureComponentPlot):
         assert mix_data.tmm.erp is not None
         feat_interp = mix_data.tmm.erp.interp_to_chans(
             waveforms=features.to(mix_data.tmm.b.means),
-            neighborhood_ids=mix_data.train_data.neighborhood_ids[inu_train],
+            neighborhood_ids=mix_data.train_data.stable_neighb_ids[inu_train],
             target_channels=target_chans,
             mean=mix_data.tmm.b.means[unit_id],
         )
@@ -1079,7 +1079,7 @@ class SplitView(MixtureComponentPlot):
             assert debug_info.split_data is not None
             chans_by_km = {}
             for ll in kmeans_labels.unique():
-                neighbs_l = debug_info.split_data.neighborhood_ids[kmeans_labels == ll]
+                neighbs_l = debug_info.split_data.stable_neighb_ids[kmeans_labels == ll]
                 chans_l = mix_data.tmm.neighb_cov.b.obs_ix[neighbs_l]
                 chans_l = chans_l[chans_l < mix_data.tmm.neighb_cov.n_channels]
                 chans_by_km[ll.item()] = chans_l.numpy(force=True)
@@ -1821,7 +1821,7 @@ def vis_split_interpolation(
         f = mix_data.reconstruct_flat(f)
         orig_wfs.append(f)
         orig_chans.append(
-            split_data.neighborhoods.b.neighborhoods[split_data.neighborhood_ids[vix]]
+            split_data.neighborhoods.b.neighborhoods[split_data.stable_neighb_ids[vix]]
         )
 
     # -- draw
@@ -1923,7 +1923,7 @@ def vis_obs_interpolation(
     chans = torch.asarray(mix_data.sorting.channels[fix]).to(channel_index)
     shifts = torch.asarray(-disp).to(sgeom)
     tchans = mix_data.tmm.neighb_cov.b.obs_ix[
-        mix_data.train_data.neighborhood_ids[trix]
+        mix_data.train_data.stable_neighb_ids[trix]
     ]
     for name, erp in (erps or {}).items():
         features[name] = erp.interp(

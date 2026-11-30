@@ -1121,6 +1121,30 @@ class EMResult:
     elbos: list[float]
 
 
+def _slice_or_none(x: Tensor | None, indices: Tensor | slice) -> Tensor | None:
+    if x is None:
+        return None
+    return x[indices]
+
+
+def _htod_or_none(
+    x: Tensor | None, indices: Tensor | slice, device: torch.device
+) -> Tensor | None:
+    if x is None:
+        return None
+    return x[indices].to(device, non_blocking=True)
+
+
+@databag
+class SpikeFeatures:
+    xt: Tensor | None
+    whitenedx: Tensor
+    CmoCooinvx: Tensor | None
+    noise_logliks: Tensor
+    probe_neighb_ids: Tensor | None
+    drift_phases: Tensor | None
+
+
 @databag
 class SpikeDataBatch:
     """Yielded by data object .batches()
@@ -1129,12 +1153,14 @@ class SpikeDataBatch:
     """
 
     batch: Tensor | slice | None
-    neighborhood_ids: Tensor
+    stable_neighb_ids: Tensor
     xt: Tensor | None
     candidates: Tensor
     whitenedx: Tensor
     noise_logliks: Tensor
     CmoCooinvx: Tensor | None
+    probe_neighb_ids: Tensor | None
+    drift_phases: Tensor | None
     candidate_count: int | None
     sample_weights: Tensor | None
 
@@ -1258,24 +1284,23 @@ class DenseSpikeData:
     indices: Tensor
     neighborhoods: SpikeNeighborhoods
     neighb_supset: Tensor
-    neighborhood_ids: Tensor
+    stable_neighb_ids: Tensor
     xt: Tensor | None
     whitenedx: Tensor
     CmoCooinvx: Tensor | None
     noise_logliks: Tensor
+    probe_neighb_ids: Tensor | None
+    drift_phases: Tensor | None
     sample_weights: Tensor | None
     batch_size: int
 
     def __post_init__(self):
-        assert self.score_only == (self.CmoCooinvx is None)
+        assert (self.xt is None) == (self.CmoCooinvx is None)
+        assert (self.probe_neighb_ids is None) == (self.drift_phases is None)
 
     @property
     def N(self) -> int:  # noqa: N802
         return self.whitenedx.shape[0]
-
-    @property
-    def score_only(self) -> bool:
-        return self.xt is None
 
     def x(self) -> Tensor | None:
         if self.xt is None:
@@ -1283,32 +1308,23 @@ class DenseSpikeData:
         return self.xt.transpose(1, 2).reshape(self.N, -1)
 
     def slice(self, indices: Tensor | slice):
-        if self.sample_weights is None:
-            sample_weights = None
-        else:
-            sample_weights = self.sample_weights[indices]
-        if self.score_only:
-            xt = CmoCooinvx = None
-        else:
-            assert self.xt is not None
-            assert self.CmoCooinvx is not None
-            xt = self.xt[indices]
-            CmoCooinvx = self.CmoCooinvx[indices]
         return DenseSpikeData(
             indices=self.indices[indices],
             neighborhoods=self.neighborhoods,
             neighb_supset=self.neighb_supset,
-            neighborhood_ids=self.neighborhood_ids[indices],
-            xt=xt,
+            stable_neighb_ids=self.stable_neighb_ids[indices],
+            xt=_slice_or_none(self.xt, indices),
             whitenedx=self.whitenedx[indices],
-            CmoCooinvx=CmoCooinvx,
+            CmoCooinvx=_slice_or_none(self.CmoCooinvx, indices),
             noise_logliks=self.noise_logliks[indices],
-            sample_weights=sample_weights,
+            probe_neighb_ids=_slice_or_none(self.probe_neighb_ids, indices),
+            drift_phases=_slice_or_none(self.drift_phases, indices),
+            sample_weights=_slice_or_none(self.sample_weights, indices),
             batch_size=self.batch_size,
         )
 
     def covered_channels(self, min_count=0):
-        counts = self.neighborhoods.b.indicators[:, self.neighborhood_ids].sum(1)
+        counts = self.neighborhoods.b.indicators[:, self.stable_neighb_ids].sum(1)
         if min_count:
             (channels,) = (counts >= min_count).nonzero(as_tuple=True)
         else:
@@ -1326,10 +1342,11 @@ class DenseSpikeData:
         assert x.shape[0] == self.N
         n, rank, nco = x.shape
         nc = self.neighborhoods.n_channels
-        channels = self.neighborhoods.b.neighborhoods[self.neighborhood_ids].view(-1)
+        channels = self.neighborhoods.b.neighborhoods[self.stable_neighb_ids].view(-1)
         assert channels.numel() == n * nco
 
-        counts = weights.T @ self.neighborhoods.b.indicators[:, self.neighborhood_ids].T
+        neighb_indicators = self.neighborhoods.b.indicators[:, self.stable_neighb_ids]
+        counts = weights.T @ neighb_indicators.T
         counts += pseudocount
         counts = counts.where(counts > 0, 1.0)
 
@@ -1350,11 +1367,10 @@ class DenseSpikeData:
 
         # spike_chan_inds: n_channels x n_spikes
         if within is None:
-            spike_chan_inds = self.neighborhoods.b.indicators[:, self.neighborhood_ids]
+            spike_chan_inds = self.neighborhoods.b.indicators[:, self.stable_neighb_ids]
         else:
-            spike_chan_inds = self.neighborhoods.b.indicators[within][
-                :, self.neighborhood_ids
-            ]
+            spike_chan_inds = self.neighborhoods.b.indicators[within]
+            spike_chan_inds = spike_chan_inds[:, self.stable_neighb_ids]
 
         # counts: count on each channel for each unit, K x n_channels
         counts = weights.T @ spike_chan_inds.T
@@ -1408,7 +1424,7 @@ class ComponentBlockData:
     def from_block_sizes(
         cls, data: DenseSpikeData, block_sizes: Sequence[int], block_unit_ids: Tensor
     ) -> Self:
-        device = data.neighborhood_ids.device
+        device = data.stable_neighb_ids.device
         block_ids = torch.repeat_interleave(
             torch.arange(len(block_sizes), device=device),
             torch.as_tensor(block_sizes, device=device),
@@ -1464,7 +1480,7 @@ class ComponentBlockData:
 
     def unit_candidates(self, lut: NeighborhoodLUT) -> Tensor:
         units = self.block_unit_ids[self.block_ids]
-        lut_ixs = lut.b.lut[units.clamp(min=0), self.data.neighborhood_ids[:, None]]
+        lut_ixs = lut.b.lut[units.clamp(min=0), self.data.stable_neighb_ids[:, None]]
         covered = (units >= 0).logical_and_(lut_ixs < lut.b.unit_ids.shape[0])
         return units.where(covered, -1)
 
@@ -1484,7 +1500,7 @@ class ComponentBlockData:
         candidates = self.unit_candidates(lut)
         d = self.data
         sparse_batches = _sparse_candidate_batches(
-            candidates, d.neighborhood_ids, lut, batch_size=d.batch_size
+            candidates, d.stable_neighb_ids, lut, batch_size=d.batch_size
         )
 
         batches = []
@@ -1493,15 +1509,15 @@ class ComponentBlockData:
             sl = slice(i0, min(d.N, i0 + d.batch_size))
             batch = SpikeDataBatch(
                 batch=sl,
-                neighborhood_ids=d.neighborhood_ids[sl],
-                xt=None if d.xt is None else d.xt[sl],
+                stable_neighb_ids=d.stable_neighb_ids[sl],
+                xt=_slice_or_none(d.xt, sl),
                 whitenedx=d.whitenedx[sl],
                 noise_logliks=d.noise_logliks[sl],
-                CmoCooinvx=None if d.CmoCooinvx is None else d.CmoCooinvx[sl],
+                CmoCooinvx=_slice_or_none(d.CmoCooinvx, sl),
+                probe_neighb_ids=_slice_or_none(d.probe_neighb_ids, sl),
+                drift_phases=_slice_or_none(d.drift_phases, sl),
                 candidates=candidates[sl],
-                sample_weights=None
-                if d.sample_weights is None
-                else d.sample_weights[sl],
+                sample_weights=_slice_or_none(d.sample_weights, sl),
                 candidate_count=scands.spike_ixs.shape[0],
             )
             batches.append((batch, scands, local_luts))
@@ -1593,7 +1609,7 @@ class BatchedSpikeData:
 
         # adjacencies...
         self.neighborhoods = neighborhoods
-        self.neighborhood_ids = neighborhoods.b.neighborhood_ids
+        self.stable_neighb_ids = neighborhoods.b.neighborhood_ids
         self.explore_neighb_steps = explore_neighb_steps
         self.coverage_steps = coverage_steps
         if neighb_adj is None:
@@ -1649,7 +1665,7 @@ class BatchedSpikeData:
             un_adj=self.un_adj,
             explore_adj=self.explore_adj,
             neighb_adj=self.neighb_adj,
-            neighborhood_ids=self.neighborhood_ids,
+            neighborhood_ids=self.stable_neighb_ids,
             gen=self.rg,
             allow_uncovered=allow_uncovered,
         )
@@ -1730,7 +1746,7 @@ class BatchedSpikeData:
             n_units=n_units,
             explore_steps=self.explore_neighb_steps,
             neighborhoods=self.neighborhoods,
-            neighborhood_ids=self.neighborhood_ids,
+            neighborhood_ids=self.stable_neighb_ids,
             un_adj_lut=un_adj_lut,
             expand_from_lut=expand_from_lut,
         )
@@ -1753,7 +1769,7 @@ class BatchedSpikeData:
             un_adj=self.un_adj,
             explore_adj=self.explore_adj,
             neighb_adj=self.neighb_adj,
-            neighborhood_ids=self.neighborhood_ids,
+            neighborhood_ids=self.stable_neighb_ids,
             gen=self.rg,
             ensure_coverage_only=True,
             allow_new_units=allow_new_units,
@@ -1784,7 +1800,7 @@ class BatchedSpikeData:
             assert self.rg is not None
             _bootstrap_top(
                 candidates=self.candidates,
-                neighborhood_ids=self.neighborhood_ids,
+                neighborhood_ids=self.stable_neighb_ids,
                 n_candidates=self.n_candidates,
                 un_adj=self.un_adj,
                 un_adj_lut=self.un_adj_lut,
@@ -1847,6 +1863,8 @@ class StreamingSpikeData(BatchedSpikeData):
         device: torch.device,
         neighb_cov: NeighborhoodCovariance,
         batch_size: int = 512,
+        probe_neighb_ids: Tensor | None = None,
+        drift_phases: Tensor | None = None,
     ):
         # I must have explore adj == un_adj. Otherwise, update() should call
         # update_adjacency(). But this object is just designed to do soft
@@ -1871,6 +1889,15 @@ class StreamingSpikeData(BatchedSpikeData):
         self.neighb_cov = neighb_cov
         self.x = x
         self.proposals = None
+        assert (probe_neighb_ids is None) == (drift_phases is None)
+        if probe_neighb_ids is not None:
+            assert probe_neighb_ids.shape == (self.N,)
+            assert probe_neighb_ids.device == device
+        if drift_phases is not None:
+            assert drift_phases.shape == (self.N,)
+            assert drift_phases.device == device
+        self.probe_neighb_ids = probe_neighb_ids
+        self.drift_phases = drift_phases
 
     def update(
         self,
@@ -1925,12 +1952,18 @@ class StreamingSpikeData(BatchedSpikeData):
     def batch(
         self, spike_indices: Tensor | slice, batch_index: int | None = None
     ) -> SpikeDataBatch:
-        neighb_ids = self.neighborhood_ids[spike_indices]
+        neighb_ids = self.stable_neighb_ids[spike_indices]
         assert self.proposals is not None
         candidates = self.proposals[neighb_ids]
+        probe_neighb_ids = _slice_or_none(self.probe_neighb_ids, spike_indices)
+        drift_phases = _slice_or_none(self.drift_phases, spike_indices)
+        if probe_neighb_ids is None:
+            whiten_ids = neighb_ids
+        else:
+            whiten_ids = probe_neighb_ids
         x = _read_ix_maybe_mmap(self.x, spike_indices).to(self.device)
         wx, noise_loglik = _whiten_and_noise_score_batch(
-            x=x, neighb_ids=neighb_ids, neighb_cov=self.neighb_cov
+            x=x, neighb_ids=whiten_ids, neighb_cov=self.neighb_cov
         )
         # my x is not channels-major as the TruncatedSpikeData's is, and that's
         # what's assumed in the statistics pass.
@@ -1940,11 +1973,13 @@ class StreamingSpikeData(BatchedSpikeData):
             batch=spike_indices,
             xt=None,
             candidates=candidates,
-            neighborhood_ids=neighb_ids,
+            stable_neighb_ids=neighb_ids,
             whitenedx=wx,
             noise_logliks=noise_loglik,
             sample_weights=None,
             CmoCooinvx=None,
+            probe_neighb_ids=probe_neighb_ids,
+            drift_phases=drift_phases,
             candidate_count=None,
         )
 
@@ -1970,6 +2005,8 @@ class TruncatedSpikeData(BatchedSpikeData):
         noise_logliks: Tensor,
         neighborhoods: SpikeNeighborhoods,
         sample_weights: Tensor | None,
+        probe_neighb_ids: Tensor | None = None,
+        drift_phases: Tensor | None = None,
         search_adj: Literal["top", "explore"] = "top",
         seed: int | np.random.Generator = 0,
         batch_size: int = 128,
@@ -2016,24 +2053,26 @@ class TruncatedSpikeData(BatchedSpikeData):
         assert neighborhoods.neighborhood_ids.shape == (self.N,)
         self.storage_device = whitenedx.device
         assert self.storage_device in (device, torch.device("cpu"))
-        for f in (xt, whitenedx, CmoCooinvx, noise_logliks):
-            assert f is None or f.device == self.storage_device
-            assert (
-                self.storage_device == device
-                or f is None
-                or not f.numel()
-                or f.is_pinned()
-            )
-
-        self.score_only = xt is None
-        assert self.score_only == (CmoCooinvx is None)
+        for f in (xt, whitenedx, CmoCooinvx, noise_logliks, probe_neighb_ids, drift_phases):  # fmt: off
+            if f is None:
+                continue
+            assert f.device == self.storage_device
+            assert self.storage_device == device or not f.numel() or f.is_pinned()
+        assert (xt is None) == (CmoCooinvx is None)
         if xt is not None:
             assert whitenedx.shape == (self.N, xt.shape[1] * xt.shape[2])
+        assert (probe_neighb_ids is None) == (drift_phases is None)
+        if probe_neighb_ids is not None:
+            assert probe_neighb_ids.shape == (self.N,)
+        if drift_phases is not None:
+            assert drift_phases.shape == (self.N,)
 
         self.xt = xt
         self.whitenedx = whitenedx
         self.CmoCooinvx = CmoCooinvx
         self.noise_logliks = noise_logliks
+        self.probe_neighb_ids = probe_neighb_ids
+        self.drift_phases = drift_phases
         self.dense_slice_size_per_unit = dense_slice_size_per_unit
         self.search_adj = search_adj
 
@@ -2078,9 +2117,17 @@ class TruncatedSpikeData(BatchedSpikeData):
         whitenedx: Tensor | None = None,
         CmoCooinvx: Tensor | None = None,
         noise_logliks: Tensor | None = None,
+        probe_neighb_ids: Tensor | None = None,
+        drift_phases: Tensor | None = None,
     ) -> Self:
         assert len(x) == len(neighborhoods.b.neighborhood_ids)
-        if score_only:
+        assert (probe_neighb_ids is None) == (drift_phases is None)
+        if probe_neighb_ids is not None:
+            assert xt is None
+            assert CmoCooinvx is None
+            assert whitenedx is not None
+            assert noise_logliks is not None
+        elif score_only:
             assert xt is None
             assert whitenedx is None
             assert CmoCooinvx is None
@@ -2110,6 +2157,8 @@ class TruncatedSpikeData(BatchedSpikeData):
             noise_logliks=noise_logliks,
             neighborhoods=neighborhoods,
             sample_weights=sample_weights,
+            probe_neighb_ids=probe_neighb_ids,
+            drift_phases=drift_phases,
             seed=seed,
             batch_size=batch_size,
             explore_neighb_steps=explore_neighb_steps,
@@ -2146,7 +2195,7 @@ class TruncatedSpikeData(BatchedSpikeData):
             value=self.un_adj_lut.b.unit_ids.shape[0],
         ).long()
         top_lut_ixs = lut_padded[
-            self.candidates[:, : self.n_candidates], self.neighborhood_ids[:, None]
+            self.candidates[:, : self.n_candidates], self.stable_neighb_ids[:, None]
         ]
 
         # fill in search neighbors with topk of distances, constrained by adj
@@ -2201,7 +2250,7 @@ class TruncatedSpikeData(BatchedSpikeData):
         lut = NeighborhoodLUT.from_candidates_and_neighborhoods(
             candidates=self.candidates,
             neighborhoods=self.neighborhoods,
-            neighborhood_ids=self.neighborhood_ids,
+            neighborhood_ids=self.stable_neighb_ids,
             neighb_supset=self.neighb_supset,
             n_units=distances.shape[0],
         )
@@ -2219,68 +2268,57 @@ class TruncatedSpikeData(BatchedSpikeData):
     ) -> SpikeDataBatch:
         assert self.candidates is not None
         candidates = self.candidates[spike_indices]
-        if self.sample_weights is None:
-            sample_weights = None
-        else:
-            sample_weights = self.sample_weights[spike_indices]
-        xt, whitenedx, CmoCooinvx, noise_logliks = self.features(spike_indices)
+        f = self.features(spike_indices)
         return SpikeDataBatch(
             batch=spike_indices,
-            neighborhood_ids=self.neighborhood_ids[spike_indices],
-            xt=xt,
+            stable_neighb_ids=self.stable_neighb_ids[spike_indices],
+            xt=f.xt,
             candidates=candidates,
-            CmoCooinvx=CmoCooinvx,
-            whitenedx=whitenedx,
-            noise_logliks=noise_logliks,
-            sample_weights=sample_weights,
+            CmoCooinvx=f.CmoCooinvx,
+            whitenedx=f.whitenedx,
+            noise_logliks=f.noise_logliks,
+            probe_neighb_ids=f.probe_neighb_ids,
+            drift_phases=f.drift_phases,
+            sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             candidate_count=int(self.batch_candidate_counts[batch_index]),
         )
 
-    def features(
-        self, spike_indices: Tensor | slice
-    ) -> tuple[Tensor | None, Tensor, Tensor | None, Tensor]:
-        """xt, whitenedx, CmoCooinvx, noise_logliks -> device"""
+    def features(self, spike_indices: Tensor | slice) -> SpikeFeatures:
         if self.storage_device == self.device:
-            return (
-                None if self.xt is None else self.xt[spike_indices],
-                self.whitenedx[spike_indices],
-                None if self.CmoCooinvx is None else self.CmoCooinvx[spike_indices],
-                self.noise_logliks[spike_indices],
+            return SpikeFeatures(
+                xt=_slice_or_none(self.xt, spike_indices),
+                whitenedx=self.whitenedx[spike_indices],
+                CmoCooinvx=_slice_or_none(self.CmoCooinvx, spike_indices),
+                noise_logliks=self.noise_logliks[spike_indices],
+                probe_neighb_ids=_slice_or_none(self.probe_neighb_ids, spike_indices),
+                drift_phases=_slice_or_none(self.drift_phases, spike_indices),
             )
         if torch.is_tensor(spike_indices):
             spike_indices = spike_indices.cpu()
         dev = self.device
-        if self.xt is None:
-            xt = None
-        else:
-            xt = self.xt[spike_indices].to(dev, non_blocking=True)
-        if self.CmoCooinvx is None:
-            CmoCooinvx = None
-        else:
-            CmoCooinvx = self.CmoCooinvx[spike_indices].to(dev, non_blocking=True)
-        return (
-            xt,
-            self.whitenedx[spike_indices].to(dev, non_blocking=True),
-            CmoCooinvx,
-            self.noise_logliks[spike_indices].to(dev, non_blocking=True),
+        return SpikeFeatures(
+            xt=_htod_or_none(self.xt, spike_indices, dev),
+            whitenedx=self.whitenedx[spike_indices].to(dev, non_blocking=True),
+            CmoCooinvx=_htod_or_none(self.CmoCooinvx, spike_indices, dev),
+            noise_logliks=self.noise_logliks[spike_indices].to(dev, non_blocking=True),
+            probe_neighb_ids=_htod_or_none(self.probe_neighb_ids, spike_indices, dev),
+            drift_phases=_htod_or_none(self.drift_phases, spike_indices, dev),
         )
 
     def dense_slice(self, spike_indices: Tensor) -> DenseSpikeData:
-        if self.sample_weights is None:
-            sample_weights = None
-        else:
-            sample_weights = self.sample_weights[spike_indices]
-        xt, whitenedx, CmoCooinvx, noise_logliks = self.features(spike_indices)
+        f = self.features(spike_indices)
         return DenseSpikeData(
             indices=spike_indices,
             neighborhoods=self.neighborhoods,
-            neighborhood_ids=self.neighborhood_ids[spike_indices],
+            stable_neighb_ids=self.stable_neighb_ids[spike_indices],
             neighb_supset=self.neighb_supset,
-            xt=xt,
-            whitenedx=whitenedx,
-            CmoCooinvx=CmoCooinvx,
-            noise_logliks=noise_logliks,
-            sample_weights=sample_weights,
+            xt=f.xt,
+            whitenedx=f.whitenedx,
+            CmoCooinvx=f.CmoCooinvx,
+            noise_logliks=f.noise_logliks,
+            probe_neighb_ids=f.probe_neighb_ids,
+            drift_phases=f.drift_phases,
+            sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             batch_size=self.batch_size,
         )
 
@@ -2318,7 +2356,7 @@ class TruncatedSpikeData(BatchedSpikeData):
         if nixs > n_target and min_per_neighborhood:
             ixs = stratified_subsample(
                 ixs,
-                self.neighborhood_ids[ixs],
+                self.stable_neighb_ids[ixs],
                 n_groups=self.neighborhoods.n_neighborhoods,
                 n_target=n_target,
                 min_per_group=min_per_neighborhood,
@@ -2503,22 +2541,20 @@ class FullProposalDataView(BatchedSpikeData):
     def batch(
         self, spike_indices: Tensor | slice, batch_index: int | None = None
     ) -> SpikeDataBatch:
-        neighb_ids = self.neighborhood_ids[spike_indices]
+        neighb_ids = self.stable_neighb_ids[spike_indices]
         candidates = self.proposals[neighb_ids]
-        if self.sample_weights is None:
-            sample_weights = None
-        else:
-            sample_weights = self.sample_weights[spike_indices]
-        xt, whitenedx, CmoCooinvx, noise_logliks = self.data.features(spike_indices)
+        f = self.data.features(spike_indices)
         return SpikeDataBatch(
             batch=spike_indices,
-            neighborhood_ids=self.neighborhood_ids[spike_indices],
-            xt=xt,
+            stable_neighb_ids=neighb_ids,
+            xt=f.xt,
             candidates=candidates,
-            CmoCooinvx=CmoCooinvx,
-            whitenedx=whitenedx,
-            noise_logliks=noise_logliks,
-            sample_weights=sample_weights,
+            CmoCooinvx=f.CmoCooinvx,
+            whitenedx=f.whitenedx,
+            noise_logliks=f.noise_logliks,
+            probe_neighb_ids=f.probe_neighb_ids,
+            drift_phases=f.drift_phases,
+            sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             candidate_count=None,
         )
 
@@ -2924,7 +2960,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
         lut = NeighborhoodLUT.from_candidates_and_neighborhoods(
             candidates=candidates,
             neighborhoods=data.data.neighborhoods,
-            neighborhood_ids=data.data.neighborhood_ids,
+            neighborhood_ids=data.data.stable_neighb_ids,
             neighb_supset=data.data.neighb_supset,
             n_units=self.n_units,
         )
@@ -3339,13 +3375,15 @@ class TruncatedMixtureModel(BaseMixtureModel):
         )
         batch = SpikeDataBatch(
             batch=None,
-            neighborhood_ids=neighborhood_ids,
+            stable_neighb_ids=neighborhood_ids,
             xt=None,
             candidates=candidates,
             whitenedx=wx,
             noise_logliks=noise_logliks,
             sample_weights=None,
             CmoCooinvx=None,
+            probe_neighb_ids=None,
+            drift_phases=None,
             candidate_count=candidate_count,
         )
         scores = self.score_batch(
@@ -3369,7 +3407,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
         assert self.lut_params is not None
         return _score_batch(
             candidates=batch.candidates,
-            neighborhood_ids=batch.neighborhood_ids,
+            neighborhood_ids=batch.stable_neighb_ids,
             n_candidates=n_candidates,
             whitenedx=batch.whitenedx,
             noise_logliks=batch.noise_logliks,
@@ -3403,7 +3441,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
         if scands is None:
             [(scands, local_luts)] = _sparse_candidate_batches(
                 scores.candidates,
-                batch.neighborhood_ids,
+                batch.stable_neighb_ids,
                 self.lut,
                 batch_size=scores.candidates.shape[0],
                 allow_blanks=allow_blanks,
@@ -6050,12 +6088,12 @@ def initialize_params_from_dense_data(
         return channel_mask, masked_means, None, full_coverage
 
     # imputed, centered data on covered chans
-    source_channels = data.neighborhoods.b.neighborhoods[data.neighborhood_ids]
+    source_channels = data.neighborhoods.b.neighborhoods[data.stable_neighb_ids]
     source_means = F.pad(means, (0, 1))[:, :, source_channels]
     centered = x_erp[None] - source_means.permute(0, 2, 1, 3)
     centered = erp.interp_to_chans(
         centered.reshape(K * data.N, noise.rank, -1),
-        data.neighborhood_ids.repeat(K),
+        data.stable_neighb_ids.repeat(K),
         target_channels=covered_chans,
         mean=means.new_zeros((noise.rank, nc)),
     )
@@ -6777,7 +6815,7 @@ def try_kmeans(
         assert erp_x is not None
     erp_x = erp_x.view(data.N, feature_rank, -1)
     mean = data.masked_observed_mean(erp_x)[0]
-    x = erp.interp_to_chans(erp_x, data.neighborhood_ids, channels, mean=mean)
+    x = erp.interp_to_chans(erp_x, data.stable_neighb_ids, channels, mean=mean)
     x = x.view(len(x), -1)
     x_ret = x if debug else None
 
@@ -6979,7 +7017,7 @@ def relabel_and_add_scores(
     )
 
     labels = labels_from_scores(full_scores)
-    neighb_ids = full_data.neighborhood_ids.numpy(force=True).copy()
+    neighb_ids = full_data.stable_neighb_ids.numpy(force=True).copy()
     candidates = full_scores.candidates.numpy(force=True).astype(np.int32)
     log_liks = full_scores.log_liks.numpy(force=True)
     assert full_scores.responsibilities is not None

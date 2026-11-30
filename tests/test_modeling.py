@@ -433,7 +433,7 @@ def test_truncated_mixture_low_k(low_k_simulations, K):
         assert acc >= 0.995
 
     # code path which is hit in mixture classifier
-    neighborhood_ids = full_data.neighborhood_ids.to(device)
+    neighborhood_ids = full_data.stable_neighb_ids.to(device)
     neighb_candidates = tmm.lut.full_proposal_candidates().to(device)
     assert neighb_candidates.shape[1] < n_candidates
     candidates = neighb_candidates[neighborhood_ids]
@@ -648,7 +648,7 @@ def test_accumulate_R(moppca_simulations, hat_dim):
         scores = tmm.score_batch(batch, n_candidates=train_data.n_candidates)
         [(scands, local_luts)] = mixture._sparse_candidate_batches(
             scores.candidates,
-            batch.neighborhood_ids,
+            batch.stable_neighb_ids,
             tmm.lut,
             batch_size=scores.candidates.shape[0],
         )
