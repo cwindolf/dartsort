@@ -1894,10 +1894,10 @@ class StreamingSpikeData(BatchedSpikeData):
         assert (probe_neighb_ids is None) == (drift_phases is None)
         if probe_neighb_ids is not None:
             assert probe_neighb_ids.shape == (self.N,)
-            assert probe_neighb_ids.device == device
+            assert probe_neighb_ids.device == self.stable_neighb_ids.device
         if drift_phases is not None:
             assert drift_phases.shape == (self.N,)
-            assert drift_phases.device == device
+            assert drift_phases.device == self.stable_neighb_ids.device
         self.probe_neighb_ids = probe_neighb_ids
         self.drift_phases = drift_phases
 
