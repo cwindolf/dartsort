@@ -1960,12 +1960,12 @@ class StreamingSpikeData(BatchedSpikeData):
         probe_neighb_ids = _slice_or_none(self.probe_neighb_ids, spike_indices)
         drift_phases = _slice_or_none(self.drift_phases, spike_indices)
         if probe_neighb_ids is None:
-            whiten_ids = neighb_ids
+            noise_neighb_ids = neighb_ids
         else:
-            whiten_ids = probe_neighb_ids
+            noise_neighb_ids = probe_neighb_ids
         x = _read_ix_maybe_mmap(self.x, spike_indices).to(self.device)
         wx, noise_loglik = _whiten_and_noise_score_batch(
-            x=x, neighb_ids=whiten_ids, neighb_cov=self.neighb_cov
+            x=x, neighb_ids=noise_neighb_ids, neighb_cov=self.neighb_cov
         )
         # my x is not channels-major as the TruncatedSpikeData's is, and that's
         # what's assumed in the statistics pass.
