@@ -1,5 +1,5 @@
 import math
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 import h5py
 import numpy as np
@@ -19,16 +19,21 @@ from ..util.interpolation_util import SpikeNeighborhoods, pad_geom
 from ..util.motion import MotionInfo
 from ..util.noise_util import KroneckerNoise
 from ..util.py_util import databag, panic
+from ..util.spiketorch import spawn_torch_rg
 from ..util.torch_util import BModule
 from .cluster_util import decrumb
 from .mixture import (
+    BaseMixtureModel,
     NeighborhoodCovariance,
+    NeighborhoodLUT,
     StreamingSpikeData,
+    TMMParams,
     TruncatedSpikeData,
     _pick_search_size,
     _pinned_copy,
     _whiten_and_noise_score,
     noise_huber_quantile,
+    tiny,
     train_val_split,
 )
 
@@ -158,19 +163,21 @@ class NeighborhoodMaternKernel(BModule):
         kernel_length_scale_um: float,
         kernel_phase_bins: int,
         phase_bin_edges: Tensor,
-        kriging_weights: Tensor,
+        space_whitened_kriging_weights: Tensor,
         srgeom_trunc_neighbs: Tensor,
     ):
         super().__init__()
         self.kernel_length_scale_um = kernel_length_scale_um
         self.kernel_phase_bins = kernel_phase_bins
         assert phase_bin_edges.shape == (kernel_phase_bins + 1,)
-        assert kriging_weights.ndim == 4
-        assert kriging_weights.shape[1] == kernel_phase_bins + 1
-        assert srgeom_trunc_neighbs.shape[1] == kriging_weights.shape[3]
+        assert space_whitened_kriging_weights.ndim == 4
+        assert space_whitened_kriging_weights.shape[1] == kernel_phase_bins + 1
+        assert srgeom_trunc_neighbs.shape[1] == space_whitened_kriging_weights.shape[3]
         self.register_buffer("srgeom", srgeom)
         self.register_buffer("phase_bin_edges", phase_bin_edges)
-        self.register_buffer("kriging_weights", kriging_weights)
+        self.register_buffer(
+            "space_whitened_kriging_weights", space_whitened_kriging_weights
+        )
         self.register_buffer("srgeom_trunc_neighbs", srgeom_trunc_neighbs)
 
     @classmethod
@@ -181,6 +188,7 @@ class NeighborhoodMaternKernel(BModule):
         srgeom: np.ndarray,
         pitch: float,
         probe_neighbs: SpikeNeighborhoods,
+        probe_neighb_cov: NeighborhoodCovariance,
         drift_neighbs: DriftNeighborhoods,
         kernel_length_scale_um: float,
         kernel_truncation_radius_um: float,
@@ -188,6 +196,9 @@ class NeighborhoodMaternKernel(BModule):
     ) -> Self:
         n_chans = len(geom)
         assert probe_neighbs.n_channels == n_chans
+        assert torch.equal(
+            probe_neighb_cov.b.obs_ix.cpu(), probe_neighbs.b.neighborhoods.cpu()
+        )
         n_srgeom = len(srgeom)
         srgeom_pos = torch.as_tensor(srgeom, dtype=torch.float64)
 
@@ -226,24 +237,26 @@ class NeighborhoodMaternKernel(BModule):
             max_probe_nc,
             max_n_srgeom_trunc_neighbs,
         )
-        kriging_weights = torch.zeros(krig_shape)
+        spatial_whitener = probe_neighb_cov.b.spatial_whitener.cpu().double()
+        space_whitened_kriging_weights = torch.zeros(krig_shape)
         for p, chans in enumerate(probe_neighb_chans):
             valid = chans < n_chans
             gp = torch.as_tensor(geom[chans[valid]], dtype=torch.float64)
             targets = gp[None] + phase_offsets
             (inear,) = near[p].nonzero(as_tuple=True)
-            kriging_weights[p, :, torch.from_numpy(valid), : inear.numel()] = (
-                matern_kriging_weights(
-                    srgeom_pos[inear],
-                    targets.view(-1, 2),
-                    kernel_length_scale_um,
-                    kernel_truncation_radius_um,
-                )
-                .view(kernel_phase_bins + 1, -1, inear.numel())
-                .to(torch.float32)
-            )
+            kriging_weights = srgeom_pos.new_zeros(krig_shape[1:3] + (inear.numel(),))
+            kriging_weights[:, torch.from_numpy(valid)] = matern_kriging_weights(
+                srgeom_pos[inear],
+                targets.view(-1, 2),
+                kernel_length_scale_um,
+                kernel_truncation_radius_um,
+            ).view(kernel_phase_bins + 1, -1, inear.numel())
             del targets
-        del near
+            space_whitened_kriging_weights[p, :, :, : inear.numel()] = (
+                spatial_whitener[p] @ kriging_weights
+            ).to(torch.float32)
+            del kriging_weights
+        del near, spatial_whitener
 
         # srgeom chans for each drift neighb id (stable/probe id pair)
         srgeom_trunc_neighbs = probe_trunc_neighbs[
@@ -262,7 +275,7 @@ class NeighborhoodMaternKernel(BModule):
             kernel_length_scale_um=kernel_length_scale_um,
             kernel_phase_bins=kernel_phase_bins,
             phase_bin_edges=phase_bin_edges.to(torch.float32),
-            kriging_weights=kriging_weights,
+            space_whitened_kriging_weights=space_whitened_kriging_weights,
             srgeom_trunc_neighbs=srgeom_trunc_neighbs,
         )
         return neighb_kernel
@@ -272,6 +285,367 @@ class NeighborhoodMaternKernel(BModule):
         phase_bin = torch.bucketize(drift_phases, edges[1:-1], right=True)
         phase_bin_position = (drift_phases - edges[phase_bin]) * self.kernel_phase_bins
         return phase_bin, phase_bin_position
+
+
+MStepSolver = Literal["joint", "ecm"]
+
+
+@databag
+class ForwardMixtureParams:
+    mean_prior_std: float
+    basis_prior_std: float
+    mstep_solver: MStepSolver
+    ecm_sweeps: int
+
+
+class ForwardLUTParams(BModule):
+    """Forward model LUT-dependent parameters
+
+    LUT ID is a unit x drift neighborhood pair.
+
+    These also have phase bin dimensions. Stuff is computed at phase bin edges
+    and read out by linear interpolation at intermediate phases.
+    """
+
+    def __init__(
+        self,
+        signal_rank: int,
+        n_lut: int,
+        whitened_probe_means: Tensor,
+        mean_phase_edge_dots: Tensor,
+        mean_phase_cross_dots: Tensor,
+        whitened_probe_bases: Tensor | None,
+        basis_mean_phase_edge_dots: Tensor | None,
+        basis_mean_phase_cross_dots: Tensor | None,
+        basis_phase_edge_dots: Tensor | None,
+        basis_phase_cross_dots: Tensor | None,
+    ):
+        super().__init__()
+        self.signal_rank = signal_rank
+        self.n_lut = n_lut
+        self.register_buffer(
+            "whitened_probe_means", whitened_probe_means, persistent=False
+        )
+        self.register_buffer(
+            "mean_phase_edge_dots", mean_phase_edge_dots, persistent=False
+        )
+        self.register_buffer(
+            "mean_phase_cross_dots", mean_phase_cross_dots, persistent=False
+        )
+        self.register_buffer_or_none(
+            "whitened_probe_bases", whitened_probe_bases, persistent=False
+        )
+        self.register_buffer_or_none(
+            "basis_mean_phase_edge_dots", basis_mean_phase_edge_dots, persistent=False
+        )
+        self.register_buffer_or_none(
+            "basis_mean_phase_cross_dots", basis_mean_phase_cross_dots, persistent=False
+        )
+        self.register_buffer_or_none(
+            "basis_phase_edge_dots", basis_phase_edge_dots, persistent=False
+        )
+        self.register_buffer_or_none(
+            "basis_phase_cross_dots", basis_phase_cross_dots, persistent=False
+        )
+
+    @classmethod
+    def from_lut(
+        cls,
+        means: Tensor,
+        bases: Tensor | None,
+        neighb_kernel: NeighborhoodMaternKernel,
+        drift_neighbs: DriftNeighborhoods,
+        unit_drift_lut: NeighborhoodLUT,
+        puff=1.0,
+    ):
+        signal_rank = 0 if bases is None else bases.shape[1]
+        n_srgeom = neighb_kernel.b.srgeom.shape[0]
+        _, n_phase_edges, max_probe_nc, _ = (
+            neighb_kernel.b.space_whitened_kriging_weights.shape
+        )
+        self = cls._new_empty(
+            unit_drift_lut.b.unit_ids.shape[0],
+            signal_rank,
+            n_phase_edges=n_phase_edges,
+            dim_obs=(means.shape[1] // n_srgeom) * max_probe_nc,
+            device=means.device,
+            puff=puff,
+        )
+        self.update(means, bases, neighb_kernel, drift_neighbs, unit_drift_lut)
+        return self
+
+    def update(
+        self,
+        means: Tensor,
+        bases: Tensor | None,
+        neighb_kernel: NeighborhoodMaternKernel,
+        drift_neighbs: DriftNeighborhoods,
+        unit_drift_lut: NeighborhoodLUT,
+        batch_size=256,
+    ):
+        self._resize_(unit_drift_lut.b.unit_ids.shape[0])
+        for i0 in range(0, self.n_lut, batch_size):
+            i1 = min(self.n_lut, i0 + batch_size)
+            _update_forward_lut_mean_batch(
+                self, i0, i1, means, unit_drift_lut, neighb_kernel, drift_neighbs
+            )
+            if self.signal_rank == 0:
+                continue
+            assert bases is not None
+            _update_forward_lut_ppca_batch(
+                self, i0, i1, bases, unit_drift_lut, neighb_kernel, drift_neighbs
+            )
+
+    @classmethod
+    def _new_empty(
+        cls,
+        n_lut: int,
+        signal_rank: int,
+        n_phase_edges: int,
+        dim_obs: int,
+        device: torch.device,
+        puff=1.0,
+    ) -> Self:
+        n0 = n_lut if puff == 1.0 else int(puff * n_lut)
+        E = n_phase_edges
+        M = signal_rank
+        if signal_rank:
+            wpb = torch.zeros((n0, E, M, dim_obs), device=device)
+            bm_edge = torch.zeros((n0, E, M), device=device)
+            bm_cross = torch.zeros((n0, E - 1, M), device=device)
+            b_edge = torch.zeros((n0, E, M, M), device=device)
+            b_cross = torch.zeros((n0, E - 1, M, M), device=device)
+        else:
+            wpb = bm_edge = bm_cross = b_edge = b_cross = None
+        self = cls(
+            signal_rank=signal_rank,
+            n_lut=n0,
+            whitened_probe_means=torch.zeros((n0, E, dim_obs), device=device),
+            mean_phase_edge_dots=torch.zeros((n0, E), device=device),
+            mean_phase_cross_dots=torch.zeros((n0, E - 1), device=device),
+            whitened_probe_bases=wpb,
+            basis_mean_phase_edge_dots=bm_edge,
+            basis_mean_phase_cross_dots=bm_cross,
+            basis_phase_edge_dots=b_edge,
+            basis_phase_cross_dots=b_cross,
+        )
+        if n0 != n_lut:
+            self._resize_(n_lut)
+        return self
+
+    def _resize_(self, n_lut_new: int):
+        if n_lut_new == self.n_lut:
+            return
+        self.n_lut = n_lut_new
+        names = [
+            "whitened_probe_means",
+            "mean_phase_edge_dots",
+            "mean_phase_cross_dots",
+        ]
+        if self.signal_rank:
+            names += [
+                "whitened_probe_bases",
+                "basis_mean_phase_edge_dots",
+                "basis_mean_phase_cross_dots",
+                "basis_phase_edge_dots",
+                "basis_phase_cross_dots",
+            ]
+        for name in names:
+            buf = getattr(self.b, name)
+            buf.resize_(n_lut_new, *buf.shape[1:])
+            buf.zero_()
+
+
+def _update_forward_lut_mean_batch(
+    lut_params: ForwardLUTParams,
+    i0: int,
+    i1: int,
+    means: Tensor,
+    unit_drift_lut: NeighborhoodLUT,
+    neighb_kernel: NeighborhoodMaternKernel,
+    drift_neighbs: DriftNeighborhoods,
+):
+    """Update the rank 0 precomputed LUT params
+
+    We need to read out new: predicted whitened means on the original probe based on
+    the truncated srgeom data ("whitened" means: spatially whitened kriging weights
+    are applied). These are computed at each phase bin edge.
+
+    Then the inner products at each bin edge and cross terms over bin edges are stored.
+    """
+    n = i1 - i0
+    uu = unit_drift_lut.b.unit_ids[i0:i1]
+    gg = unit_drift_lut.b.neighb_ids[i0:i1]
+    n_srgeom = neighb_kernel.b.srgeom.shape[0]
+    rank = means.shape[1] // n_srgeom
+
+    means_trunc = F.pad(means[uu].view(n, rank, n_srgeom), (0, 1))
+    trunc = neighb_kernel.b.srgeom_trunc_neighbs[gg]
+    means_trunc = means_trunc.take_along_dim(trunc[:, None, :], dim=2)
+    kriging_weights = neighb_kernel.b.space_whitened_kriging_weights[
+        drift_neighbs.b.probe_neighb_ids[gg]
+    ]
+    wpm = torch.einsum("nqdg,nrg->nqrd", kriging_weights, means_trunc)
+    wpm = wpm.reshape(n, wpm.shape[1], -1)
+    lut_params.b.whitened_probe_means[i0:i1] = wpm
+
+    edge_dots, cross_dots = _phase_edge_and_cross_dots(wpm[:, :, None], wpm[:, :, None])
+    lut_params.b.mean_phase_edge_dots[i0:i1] = edge_dots[:, :, 0, 0]
+    lut_params.b.mean_phase_cross_dots[i0:i1] = cross_dots[:, :, 0, 0]
+
+
+def _update_forward_lut_ppca_batch(
+    lut_params: ForwardLUTParams,
+    i0: int,
+    i1: int,
+    bases: Tensor,
+    unit_drift_lut: NeighborhoodLUT,
+    neighb_kernel: NeighborhoodMaternKernel,
+    drift_neighbs: DriftNeighborhoods,
+):
+    """Like the mean version but for the bases."""
+    M = bases.shape[1]
+    n = i1 - i0
+    uu = unit_drift_lut.b.unit_ids[i0:i1]
+    gg = unit_drift_lut.b.neighb_ids[i0:i1]
+    n_srgeom = neighb_kernel.b.srgeom.shape[0]
+    rank = bases.shape[2] // n_srgeom
+
+    bases_trunc = F.pad(bases[uu].view(n, M, rank, n_srgeom), (0, 1))
+    trunc = neighb_kernel.b.srgeom_trunc_neighbs[gg]
+    bases_trunc = bases_trunc.take_along_dim(trunc[:, None, None, :], dim=3)
+    kriging_weights = neighb_kernel.b.space_whitened_kriging_weights[
+        drift_neighbs.b.probe_neighb_ids[gg]
+    ]
+    wpb = torch.einsum("nqdg,nmrg->nqmrd", kriging_weights, bases_trunc)
+    wpb = wpb.reshape(n, wpb.shape[1], M, -1)
+    assert lut_params.whitened_probe_bases is not None
+    lut_params.b.whitened_probe_bases[i0:i1] = wpb
+
+    wpm = lut_params.b.whitened_probe_means[i0:i1, :, None]
+    edge_dots, cross_dots = _phase_edge_and_cross_dots(wpb, wpm)
+    lut_params.b.basis_mean_phase_edge_dots[i0:i1] = edge_dots[..., 0]
+    lut_params.b.basis_mean_phase_cross_dots[i0:i1] = cross_dots[..., 0]
+    edge_dots, cross_dots = _phase_edge_and_cross_dots(wpb, wpb)
+    lut_params.b.basis_phase_edge_dots[i0:i1] = edge_dots
+    lut_params.b.basis_phase_cross_dots[i0:i1] = cross_dots
+
+
+def _phase_edge_and_cross_dots(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
+    """Inner products, symmetric cross term dots across adjacent edges."""
+    phase_edge_dots = a @ b.mT
+    phase_cross_dots = a[:, :-1] @ b[:, 1:].mT
+    phase_cross_dots += a[:, 1:] @ b[:, :-1].mT
+    return phase_edge_dots, phase_cross_dots
+
+
+class ForwardMixtureModel(BaseMixtureModel):
+    LP_MIN = -1000.0
+
+    def __init__(
+        self,
+        *,
+        log_proportions: Tensor,
+        means: Tensor,
+        bases: Tensor | None,
+        noise_log_prop: Tensor | None,
+        probe_neighb_cov: NeighborhoodCovariance,
+        noise: KroneckerNoise,
+        neighb_kernel: NeighborhoodMaternKernel,
+        drift_neighbs: DriftNeighborhoods,
+        lut_puff: float = 1.5,
+        known_lut: NeighborhoodLUT | None = None,
+        seed: int | np.random.Generator | torch.Generator = 0,
+        p: TMMParams,
+        fp: ForwardMixtureParams,
+    ):
+        # TODO: friend_distance how?
+        assert not p.whiten_dist
+        super().__init__(
+            unit_ids=torch.arange(means.shape[0], device=log_proportions.device),
+            signal_rank=0 if bases is None else bases.shape[1],
+            erp=None,
+            neighb_cov=probe_neighb_cov,
+            noise=noise,
+            p=p,
+        )
+        self.fp = fp
+        self.lut_puff = lut_puff
+        self.neighb_kernel = neighb_kernel
+        self.drift_neighbs = drift_neighbs
+        if noise_log_prop is not None:
+            assert (
+                log_proportions.untyped_storage().data_ptr
+                != noise_log_prop.untyped_storage().data_ptr
+            )
+        self.register_buffer("log_proportions", log_proportions)
+        self.register_buffer_or_none("noise_log_prop", noise_log_prop)
+        self.register_buffer("means", means)
+        self.register_buffer_or_none("bases", bases)
+        assert self.b.means.is_contiguous()
+        assert means.shape[1] == noise.rank * neighb_kernel.b.srgeom.shape[0]
+        if bases is not None:
+            assert self.b.bases.is_contiguous()
+            assert bases.shape[0] == self.n_units
+            assert bases.shape[2] == means.shape[1]
+        self.eps = torch.tensor(tiny, device=means.device)
+
+        self.lut_params: ForwardLUTParams | None = None
+        if known_lut is None:
+            self.lut = NeighborhoodLUT(
+                unit_ids=torch.arange(0),
+                neighb_ids=torch.arange(0),
+                lut=torch.arange(0)[None],
+            )
+        else:
+            self.lut = known_lut
+        self.unit_drift_lut = NeighborhoodLUT(
+            unit_ids=torch.arange(0),
+            neighb_ids=torch.arange(0),
+            lut=torch.arange(0)[None],
+        )
+        self.rg = spawn_torch_rg(seed, device=means.device)
+
+    def non_noise_log_proportion(self):
+        return self.b.log_proportions.logsumexp(dim=0)
+
+    @property
+    def centroids(self) -> Tensor:
+        return self.b.means
+
+    def update_lut(
+        self,
+        lut: NeighborhoodLUT,
+        *,
+        no_parameter_changes: bool = False,
+        puff: float | None = None,
+    ):
+        if no_parameter_changes and self.lut.eq(lut):
+            return
+        self.lut = lut
+        self.unit_drift_lut = NeighborhoodLUT.from_mask(
+            (lut.b.lut < lut.b.unit_ids.shape[0])[
+                :, self.drift_neighbs.b.stable_neighb_ids
+            ]
+        )
+        if self.lut_params is None:
+            puff = puff if puff is not None else self.lut_puff
+            self.lut_params = ForwardLUTParams.from_lut(
+                self.b.means,
+                self.b.bases,
+                self.neighb_kernel,
+                self.drift_neighbs,
+                self.unit_drift_lut,
+                puff=puff,
+            )
+        else:
+            self.lut_params.update(
+                self.b.means,
+                self.b.bases,
+                self.neighb_kernel,
+                self.drift_neighbs,
+                self.unit_drift_lut,
+            )
 
 
 @databag
