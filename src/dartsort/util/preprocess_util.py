@@ -115,10 +115,10 @@ def warn_about_preprocessing(rec: BaseRecording, will_preprocess: bool):
 
     if will_preprocess and in_range:
         warnings.warn(
-            f"preprocessing was configured to be skipped, but recording values "
-            f"reach |{max_abs:0.2f}| with std dev {std:0.2f}, so the recording "
-            "looks like it may already have some preprocessing applied. Just a "
-            "heads up to give a chance to double check.",
+            f"preprocessing will be applied, but recording values reach"
+            f"|{max_abs:0.2f}| with std dev {std:0.2f}, so the recording "
+            "looks like it may already have some preprocessing applied. "
+            "Just a heads-up to give you a chance to double check.",
             DSPreprocessingWarning,
             stacklevel=2,
         )
