@@ -1,10 +1,12 @@
 import os
 import warnings
 from logging import (
+    BASIC_FORMAT,
     DEBUG,
     INFO,
     NOTSET,
-    WARNING,
+    Formatter,
+    StreamHandler,
     addLevelName,
     getLevelNamesMapping,
     getLogger,
@@ -12,6 +14,7 @@ from logging import (
     setLoggerClass,
 )
 from time import perf_counter
+from typing import cast
 
 from tqdm.auto import tqdm as auto_tqdm
 from tqdm.auto import trange as auto_trange
@@ -23,20 +26,12 @@ addLevelName(DARTSORTVERBOSE, "DSVERBOSE")
 DARTSORTDEBUG = DEBUG + 5
 addLevelName(DARTSORTDEBUG, "DSDEBUG")
 
-DARTSORTIMPORTANT = WARNING
-addLevelName(DARTSORTIMPORTANT, "dartsort")
-
-
 klass = getLoggerClass()
 
 
 class DARTsortLogger(klass):
     def __init__(self, name, level=NOTSET):
         super().__init__(name, level)
-
-    def important(self, msg, *args, **kwargs):
-        if self.isEnabledFor(DARTSORTIMPORTANT):
-            self._log(DARTSORTIMPORTANT, msg, args, stacklevel=2, **kwargs)
 
     def dartsortverbose(self, msg, *args, **kwargs):
         if self.isEnabledFor(DARTSORTVERBOSE):
@@ -55,9 +50,22 @@ class DARTsortLogger(klass):
 # set/unset global logger class so only dartsort's loggers
 # are DARTsortLoggers
 setLoggerClass(DARTsortLogger)
-package_logger = getLogger(__package__)
+package_logger = cast(DARTsortLogger, getLogger((__package__ or "").partition(".")[0]))
 assert isinstance(package_logger, DARTsortLogger)
 setLoggerClass(klass)
+
+
+def warn_with_traceback(message, category, filename, lineno, file=None, line=None):
+    import sys
+    import traceback
+
+    log = file if hasattr(file, "write") else sys.stderr
+    assert log is not None
+    traceback.print_stack(file=log)
+    log.write(warnings.formatwarning(message, category, filename, lineno, line))
+
+
+_og_showwarning = warnings.showwarning
 
 
 def set_log_level(level: int | str):
@@ -73,7 +81,24 @@ def set_log_level(level: int | str):
     else:
         raise TypeError(f"Can't handle {level} ({type(level)})")
     package_logger.setLevel(ilevel)
+
+    # TODO(prose):
+    # - handler is added only when no handler exists on this logger or its ancestors
+    if not package_logger.hasHandlers():
+        handler = StreamHandler()
+        handler.setFormatter(Formatter(BASIC_FORMAT))
+        package_logger.addHandler(handler)
+
     package_logger.log(ilevel, f"Log level set to {level}.")
+
+    # override warnings to show tracebacks when debugging
+    if package_logger.isEnabledFor(DARTSORTVERBOSE):
+        package_logger.dartsortdebug(
+            "Setting warnings.showwarning to print tracebacks."
+        )
+        warnings.showwarning = warn_with_traceback  # type: ignore
+    elif warnings.showwarning is warn_with_traceback:
+        warnings.showwarning = _og_showwarning
 
 
 # set to environment-defined log level if present
@@ -84,22 +109,6 @@ elif (level := os.getenv("LOG_LEVEL")) is not None:
 
 if level:
     set_log_level(level)
-
-
-def warn_with_traceback(message, category, filename, lineno, file=None, line=None):
-    import sys
-    import traceback
-
-    log = file if hasattr(file, "write") else sys.stderr
-    assert log is not None
-    traceback.print_stack(file=log)
-    log.write(warnings.formatwarning(message, category, filename, lineno, line))
-
-
-# override warnings to show tracebacks when debugging
-if package_logger.isEnabledFor(DARTSORTVERBOSE):
-    package_logger.dartsortdebug("Setting warnings.showwarning to print tracebacks.")
-    warnings.showwarning = warn_with_traceback  # type: ignore
 
 
 def get_logger(*args, **kwargs) -> DARTsortLogger:

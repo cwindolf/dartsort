@@ -137,6 +137,8 @@ def tmm_demix(
     Infers #units using a cross-validation criterion evaluated over proposed
     splits and merges.
     """
+    global pnoid
+    pnoid = logger.isEnabledFor(DARTSORTVERBOSE)
     prog_level = 1 + logger.isEnabledFor(DARTSORTVERBOSE)
 
     saving = save_step_labels_dir is not None and (
@@ -2572,6 +2574,8 @@ class BaseMixtureModel(BModule):
         erp: NeighborhoodFiller | None,
         p: TMMParams,
     ):
+        global pnoid
+        pnoid = logger.isEnabledFor(DARTSORTVERBOSE)
         super().__init__()
         self.p = p
         self.unit_ids = unit_ids
@@ -4757,6 +4761,8 @@ def get_truncated_datasets(
     save_kwargs: dict | None = None,
     computation_cfg: ComputationConfig | None = None,
 ):
+    global pnoid
+    pnoid = logger.isEnabledFor(DARTSORTVERBOSE)
     rg = np.random.default_rng(rg)
 
     # we assume that the core neighborhoods are exactly the same as extract ones

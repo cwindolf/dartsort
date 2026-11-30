@@ -170,13 +170,13 @@ def ds_all_to_workdir(
             job_kw = get_global_job_kwargs()
         elif dart_njobs > 1:
             job_kw = get_global_job_kwargs() | dict(n_jobs=dart_njobs)
-            logger.important(
+            logger.warning(
                 f"Writing recording to {rec_dir}. Using dartsort's n_jobs ({dart_njobs}), "
                 "but this step can be controlled independently and with more detail "
                 "by using spikeinterface's set_global_job_kwargs()."
             )
         else:
-            logger.important(
+            logger.warning(
                 f"Writing recording to {rec_dir}. This can be slow with no "
                 "parallelism, consider setting n_jobs_cpu or using spikeinterface's "
                 "set_global_job_kwargs() for better control of this step."

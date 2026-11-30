@@ -266,6 +266,8 @@ class SuperresTemplateWaveformReducer(BaseWaveformFeaturizer):
         pilot: torch.Tensor | None = None,
         motion: MotionInfo | None = None,
     ):
+        global pnoid
+        pnoid = logger.isEnabledFor(DARTSORTVERBOSE)
         assert shrinkage > 0 and smoothness >= 0
         super().__init__(geom=geom, channel_index=channel_index, name=[])
         self.shape = []
