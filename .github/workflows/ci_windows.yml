@@ -16,7 +16,8 @@ jobs:
     runs-on: "windows-latest"
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     defaults:
       run:
         shell: bash -el {0}
@@ -26,6 +27,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: dartsort
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Fetch tags and describe
         run: pushd dartsort/ && git fetch --prune --unshallow --tags && git describe && popd
