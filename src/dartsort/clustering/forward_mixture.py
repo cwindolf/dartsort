@@ -19,18 +19,27 @@ from ..util.interpolation_util import SpikeNeighborhoods, pad_geom
 from ..util.motion import MotionInfo
 from ..util.noise_util import KroneckerNoise
 from ..util.py_util import databag, panic
-from ..util.spiketorch import spawn_torch_rg
-from ..util.torch_util import BModule
+from ..util.torch_util import BModule, torch_compiler
 from .cluster_util import decrumb
 from .mixture import (
     BaseMixtureModel,
+    BatchLocalLUTs,
+    FullProposalDataView,
     NeighborhoodCovariance,
     NeighborhoodLUT,
+    RobustnessStrategy,
+    Scores,
+    SparseCandidates,
+    SpikeDataBatch,
     StreamingSpikeData,
     TMMParams,
     TruncatedSpikeData,
+    _add_spike_elbos_,
+    _count_batch,
+    _huber_twicerho_and_weight,
     _pick_search_size,
     _pinned_copy,
+    _sparse_candidate_batches,
     _whiten_and_noise_score,
     noise_huber_quantile,
     tiny,
@@ -48,7 +57,7 @@ def matern_nu1(r: Tensor, kernel_length_scale_um: float) -> Tensor:
     return k
 
 
-def matern_kriging_weights(
+def matern_krigweights(
     source_pos: Tensor,
     target_pos: Tensor,
     kernel_length_scale_um: float,
@@ -73,8 +82,8 @@ def matern_kriging_weights(
     source_kernels.diagonal(dim1=-2, dim2=-1).add_(1.0 - near)
     chol = torch.linalg.cholesky(source_kernels)
     del source_kernels
-    kriging_weights = torch.cholesky_solve(target_kernels, chol)[:, :, 0]
-    return kriging_weights
+    krigweights = torch.cholesky_solve(target_kernels, chol)[:, :, 0]
+    return krigweights
 
 
 def padded_srgeom(
@@ -163,21 +172,19 @@ class NeighborhoodMaternKernel(BModule):
         kernel_length_scale_um: float,
         kernel_phase_bins: int,
         phase_bin_edges: Tensor,
-        space_whitened_kriging_weights: Tensor,
+        swkrigweights: Tensor,
         srgeom_trunc_neighbs: Tensor,
     ):
         super().__init__()
         self.kernel_length_scale_um = kernel_length_scale_um
         self.kernel_phase_bins = kernel_phase_bins
         assert phase_bin_edges.shape == (kernel_phase_bins + 1,)
-        assert space_whitened_kriging_weights.ndim == 4
-        assert space_whitened_kriging_weights.shape[1] == kernel_phase_bins + 1
-        assert srgeom_trunc_neighbs.shape[1] == space_whitened_kriging_weights.shape[3]
+        assert swkrigweights.ndim == 4
+        assert swkrigweights.shape[1] == kernel_phase_bins + 1
+        assert srgeom_trunc_neighbs.shape[1] == swkrigweights.shape[3]
         self.register_buffer("srgeom", srgeom)
         self.register_buffer("phase_bin_edges", phase_bin_edges)
-        self.register_buffer(
-            "space_whitened_kriging_weights", space_whitened_kriging_weights
-        )
+        self.register_buffer("swkrigweights", swkrigweights)
         self.register_buffer("srgeom_trunc_neighbs", srgeom_trunc_neighbs)
 
     @classmethod
@@ -238,24 +245,23 @@ class NeighborhoodMaternKernel(BModule):
             max_n_srgeom_trunc_neighbs,
         )
         spatial_whitener = probe_neighb_cov.b.spatial_whitener.cpu().double()
-        space_whitened_kriging_weights = torch.zeros(krig_shape)
+        swkrigweights = torch.zeros(krig_shape)
         for p, chans in enumerate(probe_neighb_chans):
             valid = chans < n_chans
             gp = torch.as_tensor(geom[chans[valid]], dtype=torch.float64)
             targets = gp[None] + phase_offsets
             (inear,) = near[p].nonzero(as_tuple=True)
-            kriging_weights = srgeom_pos.new_zeros(krig_shape[1:3] + (inear.numel(),))
-            kriging_weights[:, torch.from_numpy(valid)] = matern_kriging_weights(
+            krigweights = matern_krigweights(
                 srgeom_pos[inear],
                 targets.view(-1, 2),
                 kernel_length_scale_um,
                 kernel_truncation_radius_um,
             ).view(kernel_phase_bins + 1, -1, inear.numel())
             del targets
-            space_whitened_kriging_weights[p, :, :, : inear.numel()] = (
-                spatial_whitener[p] @ kriging_weights
+            swkrigweights[p, :, :, : inear.numel()] = (
+                spatial_whitener[p][:, torch.from_numpy(valid)] @ krigweights
             ).to(torch.float32)
-            del kriging_weights
+            del krigweights
         del near, spatial_whitener
 
         # srgeom chans for each drift neighb id (stable/probe id pair)
@@ -275,7 +281,7 @@ class NeighborhoodMaternKernel(BModule):
             kernel_length_scale_um=kernel_length_scale_um,
             kernel_phase_bins=kernel_phase_bins,
             phase_bin_edges=phase_bin_edges.to(torch.float32),
-            space_whitened_kriging_weights=space_whitened_kriging_weights,
+            swkrigweights=swkrigweights,
             srgeom_trunc_neighbs=srgeom_trunc_neighbs,
         )
         return neighb_kernel
@@ -283,8 +289,8 @@ class NeighborhoodMaternKernel(BModule):
     def drift_phase_bins(self, drift_phases: Tensor) -> tuple[Tensor, Tensor]:
         edges = self.b.phase_bin_edges
         phase_bin = torch.bucketize(drift_phases, edges[1:-1], right=True)
-        phase_bin_position = (drift_phases - edges[phase_bin]) * self.kernel_phase_bins
-        return phase_bin, phase_bin_position
+        phase_bin_offset = (drift_phases - edges[phase_bin]) * self.kernel_phase_bins
+        return phase_bin, phase_bin_offset
 
 
 MStepSolver = Literal["joint", "ecm"]
@@ -312,8 +318,6 @@ class ForwardLUTParams(BModule):
         signal_rank: int,
         n_lut: int,
         whitened_probe_means: Tensor,
-        mean_phase_edge_dots: Tensor,
-        mean_phase_cross_dots: Tensor,
         whitened_probe_bases: Tensor | None,
         basis_mean_phase_edge_dots: Tensor | None,
         basis_mean_phase_cross_dots: Tensor | None,
@@ -325,12 +329,6 @@ class ForwardLUTParams(BModule):
         self.n_lut = n_lut
         self.register_buffer(
             "whitened_probe_means", whitened_probe_means, persistent=False
-        )
-        self.register_buffer(
-            "mean_phase_edge_dots", mean_phase_edge_dots, persistent=False
-        )
-        self.register_buffer(
-            "mean_phase_cross_dots", mean_phase_cross_dots, persistent=False
         )
         self.register_buffer_or_none(
             "whitened_probe_bases", whitened_probe_bases, persistent=False
@@ -360,9 +358,7 @@ class ForwardLUTParams(BModule):
     ):
         signal_rank = 0 if bases is None else bases.shape[1]
         n_srgeom = neighb_kernel.b.srgeom.shape[0]
-        _, n_phase_edges, max_probe_nc, _ = (
-            neighb_kernel.b.space_whitened_kriging_weights.shape
-        )
+        _, n_phase_edges, max_probe_nc, _ = neighb_kernel.b.swkrigweights.shape
         self = cls._new_empty(
             unit_drift_lut.b.unit_ids.shape[0],
             signal_rank,
@@ -421,8 +417,6 @@ class ForwardLUTParams(BModule):
             signal_rank=signal_rank,
             n_lut=n0,
             whitened_probe_means=torch.zeros((n0, E, dim_obs), device=device),
-            mean_phase_edge_dots=torch.zeros((n0, E), device=device),
-            mean_phase_cross_dots=torch.zeros((n0, E - 1), device=device),
             whitened_probe_bases=wpb,
             basis_mean_phase_edge_dots=bm_edge,
             basis_mean_phase_cross_dots=bm_cross,
@@ -437,11 +431,7 @@ class ForwardLUTParams(BModule):
         if n_lut_new == self.n_lut:
             return
         self.n_lut = n_lut_new
-        names = [
-            "whitened_probe_means",
-            "mean_phase_edge_dots",
-            "mean_phase_cross_dots",
-        ]
+        names = ["whitened_probe_means"]
         if self.signal_rank:
             names += [
                 "whitened_probe_bases",
@@ -453,7 +443,6 @@ class ForwardLUTParams(BModule):
         for name in names:
             buf = getattr(self.b, name)
             buf.resize_(n_lut_new, *buf.shape[1:])
-            buf.zero_()
 
 
 def _update_forward_lut_mean_batch(
@@ -469,29 +458,23 @@ def _update_forward_lut_mean_batch(
 
     We need to read out new: predicted whitened means on the original probe based on
     the truncated srgeom data ("whitened" means: spatially whitened kriging weights
-    are applied). These are computed at each phase bin edge.
+    are applied), on top of working in a temporally-whitened parametrization.
 
-    Then the inner products at each bin edge and cross terms over bin edges are stored.
+    These are computed at each phase bin edge.
     """
     n = i1 - i0
     uu = unit_drift_lut.b.unit_ids[i0:i1]
     gg = unit_drift_lut.b.neighb_ids[i0:i1]
     n_srgeom = neighb_kernel.b.srgeom.shape[0]
-    rank = means.shape[1] // n_srgeom
+    feat_rank = means.shape[1] // n_srgeom
 
-    means_trunc = F.pad(means[uu].view(n, rank, n_srgeom), (0, 1))
     trunc = neighb_kernel.b.srgeom_trunc_neighbs[gg]
+    means_trunc = F.pad(means[uu].view(n, feat_rank, n_srgeom), (0, 1))
     means_trunc = means_trunc.take_along_dim(trunc[:, None, :], dim=2)
-    kriging_weights = neighb_kernel.b.space_whitened_kriging_weights[
-        drift_neighbs.b.probe_neighb_ids[gg]
-    ]
-    wpm = torch.einsum("nqdg,nrg->nqrd", kriging_weights, means_trunc)
+    swkrigweights = neighb_kernel.b.swkrigweights[drift_neighbs.b.probe_neighb_ids[gg]]
+    wpm = torch.einsum("nqdg,nrg->nqrd", swkrigweights, means_trunc)
     wpm = wpm.reshape(n, wpm.shape[1], -1)
     lut_params.b.whitened_probe_means[i0:i1] = wpm
-
-    edge_dots, cross_dots = _phase_edge_and_cross_dots(wpm[:, :, None], wpm[:, :, None])
-    lut_params.b.mean_phase_edge_dots[i0:i1] = edge_dots[:, :, 0, 0]
-    lut_params.b.mean_phase_cross_dots[i0:i1] = cross_dots[:, :, 0, 0]
 
 
 def _update_forward_lut_ppca_batch(
@@ -509,15 +492,14 @@ def _update_forward_lut_ppca_batch(
     uu = unit_drift_lut.b.unit_ids[i0:i1]
     gg = unit_drift_lut.b.neighb_ids[i0:i1]
     n_srgeom = neighb_kernel.b.srgeom.shape[0]
-    rank = bases.shape[2] // n_srgeom
+    feat_rank = bases.shape[2] // n_srgeom
 
-    bases_trunc = F.pad(bases[uu].view(n, M, rank, n_srgeom), (0, 1))
     trunc = neighb_kernel.b.srgeom_trunc_neighbs[gg]
-    bases_trunc = bases_trunc.take_along_dim(trunc[:, None, None, :], dim=3)
-    kriging_weights = neighb_kernel.b.space_whitened_kriging_weights[
-        drift_neighbs.b.probe_neighb_ids[gg]
-    ]
-    wpb = torch.einsum("nqdg,nmrg->nqmrd", kriging_weights, bases_trunc)
+    bases_trunc = F.pad(
+        bases[uu].view(n, M, feat_rank, n_srgeom), (0, 1)
+    ).take_along_dim(trunc[:, None, None, :], dim=3)
+    swkrigweights = neighb_kernel.b.swkrigweights[drift_neighbs.b.probe_neighb_ids[gg]]
+    wpb = torch.einsum("nqdg,nmrg->nqmrd", swkrigweights, bases_trunc)
     wpb = wpb.reshape(n, wpb.shape[1], M, -1)
     assert lut_params.whitened_probe_bases is not None
     lut_params.b.whitened_probe_bases[i0:i1] = wpb
@@ -539,6 +521,75 @@ def _phase_edge_and_cross_dots(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
     return phase_edge_dots, phase_cross_dots
 
 
+@databag
+class ForwardSufficientStatistics:
+    noise_N: Tensor | None
+    resp_N: Tensor
+    N: Tensor
+    Nlut: Tensor
+    R: Tensor
+    Ulut_lerp_edge: Tensor
+    Ulut_lerp_cross: Tensor
+
+    @classmethod
+    def zeros(
+        cls,
+        *,
+        n_units: int,
+        n_lut: int,
+        n_srgeom: int,
+        feature_rank: int,
+        signal_rank: int,
+        n_phase_edges: int,
+        skip_noise: bool,
+        device: torch.device,
+        count_dtype=torch.double,
+    ) -> Self:
+        hat_dim = signal_rank + 1
+        if skip_noise:
+            noise_N = None
+        else:
+            noise_N = torch.zeros((), device=device, dtype=count_dtype)
+        return cls(
+            noise_N=noise_N,
+            resp_N=torch.zeros((n_units,), device=device, dtype=count_dtype),
+            N=torch.zeros((n_units,), device=device, dtype=count_dtype),
+            Nlut=torch.zeros((n_lut,), device=device, dtype=count_dtype),
+            R=torch.zeros((n_units, n_srgeom, hat_dim, feature_rank), device=device),
+            Ulut_lerp_edge=torch.zeros(
+                (n_lut, n_phase_edges, hat_dim, hat_dim), device=device
+            ),
+            Ulut_lerp_cross=torch.zeros(
+                (n_lut, n_phase_edges - 1, hat_dim, hat_dim), device=device
+            ),
+        )
+
+    def combine(self, other: "ForwardSufficientStatistics", eps: Tensor):
+        self.resp_N += other.resp_N
+        self.N += other.N
+        w_N = other.N.div_(self.N.clamp(min=eps))
+        self.Nlut += other.Nlut
+
+        self.R += other.R.sub_(self.R).mul_(w_N[:, None, None, None])
+
+        if self.noise_N is not None:
+            assert other.noise_N is not None
+            self.noise_N += other.noise_N
+
+        w_Nlut = other.Nlut.div_(self.Nlut.clamp(min=eps))[:, None, None, None]
+        du = other.Ulut_lerp_edge.sub_(self.Ulut_lerp_edge).mul_(w_Nlut)
+        self.Ulut_lerp_edge += du
+        du = other.Ulut_lerp_cross.sub_(self.Ulut_lerp_cross).mul_(w_Nlut)
+        self.Ulut_lerp_cross += du
+
+
+@databag
+class ForwardEStepResult:
+    candidates: Tensor
+    stats: ForwardSufficientStatistics
+    elbo: Tensor
+
+
 class ForwardMixtureModel(BaseMixtureModel):
     LP_MIN = -1000.0
 
@@ -554,8 +605,6 @@ class ForwardMixtureModel(BaseMixtureModel):
         neighb_kernel: NeighborhoodMaternKernel,
         drift_neighbs: DriftNeighborhoods,
         lut_puff: float = 1.5,
-        known_lut: NeighborhoodLUT | None = None,
-        seed: int | np.random.Generator | torch.Generator = 0,
         p: TMMParams,
         fp: ForwardMixtureParams,
     ):
@@ -575,8 +624,8 @@ class ForwardMixtureModel(BaseMixtureModel):
         self.drift_neighbs = drift_neighbs
         if noise_log_prop is not None:
             assert (
-                log_proportions.untyped_storage().data_ptr
-                != noise_log_prop.untyped_storage().data_ptr
+                log_proportions.untyped_storage().data_ptr()
+                != noise_log_prop.untyped_storage().data_ptr()
             )
         self.register_buffer("log_proportions", log_proportions)
         self.register_buffer_or_none("noise_log_prop", noise_log_prop)
@@ -591,20 +640,11 @@ class ForwardMixtureModel(BaseMixtureModel):
         self.eps = torch.tensor(tiny, device=means.device)
 
         self.lut_params: ForwardLUTParams | None = None
-        if known_lut is None:
-            self.lut = NeighborhoodLUT(
-                unit_ids=torch.arange(0),
-                neighb_ids=torch.arange(0),
-                lut=torch.arange(0)[None],
-            )
-        else:
-            self.lut = known_lut
-        self.unit_drift_lut = NeighborhoodLUT(
+        self.lut = self.unit_drift_lut = NeighborhoodLUT(
             unit_ids=torch.arange(0),
             neighb_ids=torch.arange(0),
             lut=torch.arange(0)[None],
         )
-        self.rg = spawn_torch_rg(seed, device=means.device)
 
     def non_noise_log_proportion(self):
         return self.b.log_proportions.logsumexp(dim=0)
@@ -646,6 +686,679 @@ class ForwardMixtureModel(BaseMixtureModel):
                 self.drift_neighbs,
                 self.unit_drift_lut,
             )
+
+    def score_batch(
+        self,
+        batch: SpikeDataBatch,
+        *,
+        n_candidates: int,
+        fixed_responsibilities: Tensor | None = None,
+        skip_responsibility: bool = False,
+        skip_noise: bool = False,
+        scands: SparseCandidates | None = None,
+        allow_blanks: bool = False,
+        force_rank0: bool = False,
+    ) -> Scores:
+        assert self.lut_params is not None
+        assert batch.probe_neighb_ids is not None
+        assert batch.drift_neighb_ids is not None
+        assert batch.drift_phases is not None
+        # TODO: Huber constants (needs to be per unit?)
+        assert self.p.robust_strategy == "none"
+        assert self.neighb_cov.huber_k is None
+        phase_bin, phase_bin_offset = self.neighb_kernel.drift_phase_bins(
+            batch.drift_phases
+        )
+        return _score_forward_batch(
+            candidates=batch.candidates,
+            drift_neighb_ids=batch.drift_neighb_ids,
+            probe_neighb_ids=batch.probe_neighb_ids,
+            phase_bin=phase_bin,
+            phase_bin_offset=phase_bin_offset,
+            n_candidates=n_candidates,
+            whitenedx=batch.whitenedx,
+            noise_logliks=batch.noise_logliks,
+            log_proportions=self.b.log_proportions,
+            noise_log_prop=self.b.noise_log_prop,
+            lut_params=self.lut_params,
+            unit_drift_lut=self.unit_drift_lut,
+            lik_const=self.neighb_cov.b.lik_const,
+            fixed_responsibilities=fixed_responsibilities,
+            skip_responsibility=skip_responsibility,
+            robust_strategy=self.p.robust_strategy,
+            scands=scands,
+            static_size=batch.candidate_count,
+            allow_blanks=allow_blanks,
+            skip_noise=skip_noise,
+            force_rank0=force_rank0,
+        )
+
+    def estep_stats_batch(
+        self,
+        batch: SpikeDataBatch,
+        scores: Scores,
+        *,
+        scands: SparseCandidates | None = None,
+        local_luts: BatchLocalLUTs | None = None,
+        allow_blanks: bool = False,
+    ) -> ForwardSufficientStatistics:
+        assert self.lut_params is not None
+        assert batch.drift_neighb_ids is not None
+        assert batch.drift_phases is not None
+        assert scores.responsibilities is not None
+        if scands is None:
+            [(scands, local_luts)] = _sparse_candidate_batches(
+                scores.candidates,
+                batch.drift_neighb_ids,
+                self.unit_drift_lut,
+                batch_size=scores.candidates.shape[0],
+                allow_blanks=allow_blanks,
+            )
+        else:
+            assert local_luts is not None
+        if self.p.robust_strategy == "huber":
+            assert scores.duties is not None
+            mstep_weights = scores.duties
+        elif self.p.robust_strategy == "none":
+            mstep_weights = None
+        else:
+            panic(self.p.robust_strategy)
+        phase_bin, phase_bin_offset = self.neighb_kernel.drift_phase_bins(
+            batch.drift_phases
+        )
+        return _stat_pass_forward_batch(
+            whitenedx=batch.whitenedx,
+            phase_bin=phase_bin,
+            phase_bin_offset=phase_bin_offset,
+            responsibilities=scores.responsibilities,
+            mstep_weights=mstep_weights,
+            sample_weights=batch.sample_weights,
+            scands=scands,
+            local_luts=local_luts,
+            n_candidates=scores.candidates.shape[1],
+            n_units=self.n_units,
+            lut_params=self.lut_params,
+            neighb_kernel=self.neighb_kernel,
+            drift_neighbs=self.drift_neighbs,
+            eps=self.eps,
+        )
+
+    def e_step(
+        self,
+        data: TruncatedSpikeData | FullProposalDataView,
+        *,
+        show_progress: bool = False,
+        allow_blanks: bool = False,
+    ) -> ForwardEStepResult:
+        assert self.lut_params is not None
+        candidates = torch.empty(
+            (data.N, data.n_candidates), dtype=torch.long, device=data.device
+        )
+        stats = ForwardSufficientStatistics.zeros(
+            n_units=self.n_units,
+            n_lut=self.lut_params.n_lut,
+            n_srgeom=self.neighb_kernel.b.srgeom.shape[0],
+            feature_rank=self.neighb_cov.feat_rank,
+            signal_rank=self.signal_rank,
+            n_phase_edges=self.neighb_kernel.kernel_phase_bins + 1,
+            device=self.b.means.device,
+            skip_noise=False,
+        )
+        elbo_sum = torch.zeros((), device=self.b.means.device, dtype=torch.double)
+        elbo_weight = torch.zeros_like(elbo_sum)
+        for batch in data.batches(show_progress=show_progress, desc="E"):
+            batch_scores = self.score_batch(
+                batch, n_candidates=data.n_candidates, allow_blanks=allow_blanks
+            )
+            batch_stats = self.estep_stats_batch(
+                batch, batch_scores, allow_blanks=allow_blanks
+            )
+            stats.combine(batch_stats, eps=self.eps)
+            _add_spike_elbos_(elbo_sum, batch_scores, batch.sample_weights)
+            if batch.sample_weights is None:
+                elbo_weight += batch.whitenedx.shape[0]
+            else:
+                elbo_weight += batch.sample_weights.sum()
+            candidates[batch.batch] = batch_scores.candidates
+        # TODO: GP prior log density
+        return ForwardEStepResult(
+            candidates=candidates, stats=stats, elbo=elbo_sum / elbo_weight
+        )
+
+
+def _score_forward_batch(
+    *,
+    candidates: Tensor,
+    drift_neighb_ids: Tensor,
+    probe_neighb_ids: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    n_candidates: int,
+    whitenedx: Tensor,
+    noise_logliks: Tensor,
+    log_proportions: Tensor,
+    noise_log_prop: Tensor,
+    lut_params: ForwardLUTParams,
+    unit_drift_lut: NeighborhoodLUT,
+    lik_const: Tensor,
+    robust_strategy: RobustnessStrategy,
+    scands: SparseCandidates | None = None,
+    static_size: int | None = None,
+    fixed_responsibilities: Tensor | None = None,
+    skip_responsibility: bool = False,
+    skip_noise: bool = False,
+    allow_blanks: bool = False,
+    force_rank0: bool = False,
+):
+    n, Ctot = candidates.shape
+    assert whitenedx.shape[0] == n
+    assert noise_logliks.shape == (n,)
+    not_fixed = fixed_responsibilities is None
+    do_resp = not_fixed and not skip_responsibility
+    if not not_fixed:
+        assert skip_noise
+
+    if scands is None:
+        scands = SparseCandidates.from_candidates_and_neighborhood_ids(
+            candidates,
+            drift_neighb_ids,
+            unit_drift_lut,
+            static_size=static_size,
+            allow_blanks=allow_blanks,
+        )
+
+    lls = whitenedx.new_full((n, Ctot + int(not skip_noise)), fill_value=-torch.inf)
+    if not skip_noise:
+        lls[:, -1] = noise_logliks
+        lls[:, -1] += noise_log_prop
+
+    probe_ixs = probe_neighb_ids[scands.spike_ixs]
+    if lut_params.signal_rank and not force_rank0:
+        assert lut_params.whitened_probe_bases is not None
+        sparse_lls, sparse_weights = _calc_loglik_forward_ppca(
+            whitenedx=whitenedx,
+            log_proportions=log_proportions,
+            spike_ixs=scands.spike_ixs,
+            lut_ixs=scands.lut_ixs,
+            unit_ixs=scands.unit_ixs,
+            probe_ixs=probe_ixs,
+            phase_bin=phase_bin,
+            phase_bin_offset=phase_bin_offset,
+            lik_const=lik_const,
+            whitened_probe_means=lut_params.b.whitened_probe_means,
+            whitened_probe_bases=lut_params.b.whitened_probe_bases,
+            basis_mean_phase_edge_dots=lut_params.b.basis_mean_phase_edge_dots,
+            basis_mean_phase_cross_dots=lut_params.b.basis_mean_phase_cross_dots,
+            basis_phase_edge_dots=lut_params.b.basis_phase_edge_dots,
+            basis_phase_cross_dots=lut_params.b.basis_phase_cross_dots,
+            huber_k=None,
+        )
+    else:
+        sparse_lls, sparse_weights = _calc_loglik_forward_rank0(
+            whitenedx=whitenedx,
+            log_proportions=log_proportions,
+            spike_ixs=scands.spike_ixs,
+            lut_ixs=scands.lut_ixs,
+            unit_ixs=scands.unit_ixs,
+            probe_ixs=probe_ixs,
+            phase_bin=phase_bin,
+            phase_bin_offset=phase_bin_offset,
+            lik_const=lik_const,
+            whitened_probe_means=lut_params.b.whitened_probe_means,
+            huber_k=None,
+        )
+    del probe_ixs
+
+    # TODO: share below with tmm?
+    lls[scands.spike_ixs, scands.candidate_ixs] = sparse_lls
+    del sparse_lls
+    if sparse_weights is None:
+        huber_weights = None
+    else:
+        huber_weights = whitenedx.new_zeros((n, Ctot))
+        huber_weights[scands.spike_ixs, scands.candidate_ixs] = sparse_weights
+    del sparse_weights
+
+    if do_resp:
+        n_top = min(n_candidates, Ctot)
+        toplls, topinds = torch.topk(lls[:, :-1], n_top, dim=1)
+        candidates = candidates.take_along_dim(indices=topinds, dim=1)
+        if huber_weights is not None:
+            huber_weights = huber_weights.take_along_dim(indices=topinds, dim=1)
+        if n_top < n_candidates:
+            n_pad = n_candidates - n_top
+            toplls = F.pad(toplls, (0, n_pad), value=-torch.inf)
+            candidates = F.pad(candidates, (0, n_pad), value=-1)
+            if huber_weights is not None:
+                huber_weights = F.pad(huber_weights, (0, n_pad), value=0.0)
+        toplls = torch.concatenate((toplls, lls[:, -1:]), dim=1)
+    else:
+        toplls = lls
+    del lls
+
+    if robust_strategy == "huber":
+        assert huber_weights is not None
+        assert huber_weights.shape == candidates.shape
+        candidate_duties = huber_weights
+    elif robust_strategy == "none":
+        assert huber_weights is None
+        candidate_duties = None
+    else:
+        panic(robust_strategy)
+
+    if do_resp:
+        responsibilities = torch.softmax(toplls, dim=1)
+    else:
+        responsibilities = fixed_responsibilities
+
+    return Scores(
+        log_liks=toplls,
+        responsibilities=responsibilities,
+        candidates=candidates,
+        duties=candidate_duties,
+    )
+
+
+def _lerp_phase(
+    x: Tensor, lut_ixs: Tensor, phase_bin: Tensor, phase_bin_offset: Tensor
+) -> Tensor:
+    """For x with shape (n_lut, P+1, ...), lerp between bin edges at offset."""
+    lerp = x[lut_ixs, phase_bin] * (1.0 - phase_bin_offset)
+    lerp += x[lut_ixs, phase_bin + 1] * phase_bin_offset
+    return lerp
+
+
+def _lerp_phase_dots(
+    phase_edge_dots: Tensor,
+    phase_cross_dots: Tensor,
+    lut_ixs: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+) -> Tensor:
+    """Helper for dot product of lerped things, computed based on dots at edges and cross terms.
+
+    phase_bin_offset needs to be broadcast by the caller to match phase_edge_dots indexing result.
+    """
+    t = phase_bin_offset
+    lerp_dots = phase_edge_dots[lut_ixs, phase_bin] * (1.0 - t).square()
+    lerp_dots += phase_cross_dots[lut_ixs, phase_bin] * (t * (1.0 - t))
+    lerp_dots += phase_edge_dots[lut_ixs, phase_bin + 1] * t.square()
+    return lerp_dots
+
+
+@torch_compiler(fullgraph=False)
+def _forward_woodbury_terms(
+    *,
+    whitenedxsp: Tensor,
+    lut_ixs: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    whitened_probe_bases: Tensor,
+    basis_mean_phase_edge_dots: Tensor,
+    basis_mean_phase_cross_dots: Tensor,
+    basis_phase_edge_dots: Tensor,
+    basis_phase_cross_dots: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Handle lerping needed to get each spike/unit's capacitance Cholesky and whitened resid-basis product."""
+    lerp_basis = _lerp_phase(
+        whitened_probe_bases, lut_ixs, phase_bin, phase_bin_offset[:, None, None]
+    )
+    basis_x_dots = lerp_basis.bmm(whitenedxsp[:, :, None])[:, :, 0]
+    basis_mean_dots = _lerp_phase_dots(
+        basis_mean_phase_edge_dots,
+        basis_mean_phase_cross_dots,
+        lut_ixs,
+        phase_bin,
+        phase_bin_offset[:, None],
+    )
+    basis_dots = _lerp_phase_dots(
+        basis_phase_edge_dots,
+        basis_phase_cross_dots,
+        lut_ixs,
+        phase_bin,
+        phase_bin_offset[:, None, None],
+    )
+
+    basis_resid_dots = basis_x_dots.sub_(basis_mean_dots)
+    cap = basis_dots
+    cap.diagonal(dim1=-2, dim2=-1).add_(1.0)
+    cap_chol, _ = torch.linalg.cholesky_ex(cap)
+    return basis_resid_dots, cap_chol
+
+
+@torch_compiler(fullgraph=False)
+def _accumulate_forward_Ulut(  # noqa: N802
+    *,
+    hatU: Tensor,
+    lut_ixs: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    n_lut: int,
+    n_phase_edges: int,
+) -> tuple[Tensor, Tensor]:
+    hat_dim = hatU.shape[1]
+    t = phase_bin_offset[:, None, None]
+
+    Ulut_lerp_edge = hatU.new_zeros((n_lut * n_phase_edges, hat_dim, hat_dim))
+    iphase0 = torch.add(phase_bin, lut_ixs, alpha=n_phase_edges)
+    Ulut_lerp_edge.index_add_(0, iphase0, hatU * (1.0 - t).square())
+    Ulut_lerp_edge.index_add_(0, iphase0 + 1, hatU * t.square())
+
+    Ulut_lerp_cross = hatU.new_zeros((n_lut * (n_phase_edges - 1), hat_dim, hat_dim))
+    iphase2 = torch.add(phase_bin, lut_ixs, alpha=n_phase_edges - 1)
+    Ulut_lerp_cross.index_add_(0, iphase2, hatU * (t * (1.0 - t)))
+
+    Ulut_lerp_edge = Ulut_lerp_edge.view(n_lut, n_phase_edges, hat_dim, hat_dim)
+    Ulut_lerp_cross = Ulut_lerp_cross.view(n_lut, n_phase_edges - 1, hat_dim, hat_dim)
+    return Ulut_lerp_edge, Ulut_lerp_cross
+
+
+# After whitening, we want to compute the likelihood of x' ~ N(m, I + V'V), where
+# the dimensions of m and V are (RD,) and (M, RD). m and V are interpolated
+# across phase bin edges to the spike's continuous offset and whitened.
+#
+# Woodbury says
+#     (x' - m)' (I + V'V)^-1 (x' - m)
+#         = (x' - m)' [I - V' cap^-1 V] (x' - m),     cap = I_M + VV' = LL'
+#         = |x' - m|^2 - |L^-1 V (x' - m)|^2
+#
+# |x' - m|^2 is residnormsq.
+#
+# below, basis_resid_dots computes V(x' - m) = Vx' - Vm:
+#  - Vm can be read out from the phase edge and cross dots after phase-lerping.
+#  - Vx' is basis_x_dots of _forward_woodbury_terms
+#
+# The log|cap|=log|I+V'V| term is computed from cholesky diag in the ppca model.
+#
+# lik_const handles the rest in whitened probe space:
+#   lik_const[p] = log|C_t (x) C_s,p| + RD log(2pi)
+# (up to Huber stuff.)
+
+
+@torch_compiler(fullgraph=False)
+def _calc_loglik_forward_rank0(
+    *,
+    whitenedx: Tensor,
+    log_proportions: Tensor,
+    spike_ixs: Tensor,
+    lut_ixs: Tensor,
+    unit_ixs: Tensor,
+    probe_ixs: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    lik_const: Tensor,
+    whitened_probe_means: Tensor,
+    huber_k: Tensor | None,
+) -> tuple[Tensor, Tensor | None]:
+    q = phase_bin[spike_ixs]
+    t = phase_bin_offset[spike_ixs]
+    lerp_mean = _lerp_phase(whitened_probe_means, lut_ixs, q, t[:, None])
+    resid = whitenedx[spike_ixs].sub_(lerp_mean)
+    ll = resid.square_().sum(dim=1)
+    if huber_k is None:
+        weight = None
+    else:
+        ll, weight = _huber_twicerho_and_weight(ll, huber_k[probe_ixs])
+    ll += lik_const[probe_ixs]
+    ll *= -0.5
+    ll += log_proportions[unit_ixs]
+    return ll, weight
+
+
+@torch_compiler(fullgraph=False)
+def _calc_loglik_forward_ppca(
+    *,
+    whitenedx: Tensor,
+    log_proportions: Tensor,
+    spike_ixs: Tensor,
+    lut_ixs: Tensor,
+    unit_ixs: Tensor,
+    probe_ixs: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    lik_const: Tensor,
+    whitened_probe_means: Tensor,
+    whitened_probe_bases: Tensor,
+    basis_mean_phase_edge_dots: Tensor,
+    basis_mean_phase_cross_dots: Tensor,
+    basis_phase_edge_dots: Tensor,
+    basis_phase_cross_dots: Tensor,
+    huber_k: Tensor | None,
+) -> tuple[Tensor, Tensor | None]:
+    q = phase_bin[spike_ixs]
+    t = phase_bin_offset[spike_ixs]
+    whitenedxsp = whitenedx[spike_ixs]
+    basis_resid_dots, cap_chol = _forward_woodbury_terms(
+        whitenedxsp=whitenedxsp,
+        lut_ixs=lut_ixs,
+        phase_bin=q,
+        phase_bin_offset=t,
+        whitened_probe_bases=whitened_probe_bases,
+        basis_mean_phase_edge_dots=basis_mean_phase_edge_dots,
+        basis_mean_phase_cross_dots=basis_mean_phase_cross_dots,
+        basis_phase_edge_dots=basis_phase_edge_dots,
+        basis_phase_cross_dots=basis_phase_cross_dots,
+    )
+    lerp_mean = _lerp_phase(whitened_probe_means, lut_ixs, q, t[:, None])
+    resid = whitenedxsp.sub_(lerp_mean)
+    del whitenedxsp
+    residnormsq = resid.square_().sum(dim=1)
+    z = torch.linalg.solve_triangular(
+        cap_chol, basis_resid_dots[:, :, None], upper=False
+    )[:, :, 0]
+    ll = residnormsq.sub_(z.square().sum(dim=1))
+    if huber_k is None:
+        weight = None
+    else:
+        ll, weight = _huber_twicerho_and_weight(ll, huber_k[probe_ixs])
+    ll += lik_const[probe_ixs]
+    ll += cap_chol.diagonal(dim1=-2, dim2=-1).log().sum(dim=1).mul_(2.0)
+    ll *= -0.5
+    ll += log_proportions[unit_ixs]
+    return ll, weight
+
+
+def _stat_pass_forward_batch(
+    *,
+    whitenedx: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    responsibilities: Tensor,
+    mstep_weights: Tensor | None,
+    sample_weights: Tensor | None,
+    scands: SparseCandidates,
+    local_luts: BatchLocalLUTs,
+    n_candidates: int,
+    n_units: int,
+    lut_params: ForwardLUTParams,
+    neighb_kernel: NeighborhoodMaternKernel,
+    drift_neighbs: DriftNeighborhoods,
+    eps: Tensor,
+) -> ForwardSufficientStatistics:
+    n = responsibilities.shape[0]
+    if mstep_weights is not None:
+        assert mstep_weights.shape == (n, n_candidates)
+    if sample_weights is not None:
+        assert sample_weights.shape == (n,)
+        responsibilities = responsibilities * sample_weights[:, None]
+    if mstep_weights is None:
+        weightsflat = None
+    else:
+        weightsflat = mstep_weights[scands.spike_ixs, scands.candidate_ixs]
+    noise_N, resp_N, N, Nlut, Qnflat, Qnflatlut = _count_batch(
+        responsibilities=responsibilities,
+        weightsflat=weightsflat,
+        n_candidates=n_candidates,
+        spike_ixs=scands.spike_ixs,
+        candidate_ixs=scands.candidate_ixs,
+        unit_ixs=scands.unit_ixs,
+        lut_ixs=scands.lut_ixs,
+        n_units=n_units,
+        n_lut=lut_params.n_lut,
+        eps=eps,
+    )
+    n_phase_edges = neighb_kernel.kernel_phase_bins + 1
+    q = phase_bin[scands.spike_ixs]
+    t = phase_bin_offset[scands.spike_ixs]
+    if lut_params.signal_rank:
+        assert lut_params.whitened_probe_bases is not None
+        Ulut_lerp_edge, Ulut_lerp_cross, coefficients = _stat_pass_forward_batch_ppca(
+            whitenedx=whitenedx,
+            spike_ixs=scands.spike_ixs,
+            lut_ixs=scands.lut_ixs,
+            phase_bin=q,
+            phase_bin_offset=t,
+            weightsflat=weightsflat,
+            Qnflat=Qnflat,
+            Qnflatlut=Qnflatlut,
+            n_lut=lut_params.n_lut,
+            n_phase_edges=n_phase_edges,
+            whitened_probe_bases=lut_params.b.whitened_probe_bases,
+            basis_mean_phase_edge_dots=lut_params.b.basis_mean_phase_edge_dots,
+            basis_mean_phase_cross_dots=lut_params.b.basis_mean_phase_cross_dots,
+            basis_phase_edge_dots=lut_params.b.basis_phase_edge_dots,
+            basis_phase_cross_dots=lut_params.b.basis_phase_cross_dots,
+        )
+    else:
+        Ulut_lerp_edge, Ulut_lerp_cross = _accumulate_forward_Ulut(
+            hatU=Qnflatlut[:, None, None],
+            lut_ixs=scands.lut_ixs,
+            phase_bin=q,
+            phase_bin_offset=t,
+            n_lut=lut_params.n_lut,
+            n_phase_edges=n_phase_edges,
+        )
+        coefficients = Qnflat[:, None]
+    R = _accumulate_forward_R(
+        whitenedx=whitenedx,
+        coefficients=coefficients,
+        spike_ixs=scands.spike_ixs,
+        phase_bin=q,
+        phase_bin_offset=t,
+        batch_local_lut_ixs=local_luts.batch_local_lut_ixs,
+        batch_local_lut_unit_ids=local_luts.unit_ids,
+        batch_local_swkrigweights=neighb_kernel.b.swkrigweights[
+            drift_neighbs.b.probe_neighb_ids[local_luts.neighb_ids]
+        ],
+        batch_local_srgeom_trunc_neighbs=neighb_kernel.b.srgeom_trunc_neighbs[
+            local_luts.neighb_ids
+        ],
+        n_units=n_units,
+        n_srgeom=neighb_kernel.b.srgeom.shape[0],
+    )
+    return ForwardSufficientStatistics(
+        noise_N=noise_N,
+        resp_N=resp_N,
+        N=N,
+        Nlut=Nlut,
+        R=R,
+        Ulut_lerp_edge=Ulut_lerp_edge,
+        Ulut_lerp_cross=Ulut_lerp_cross,
+    )
+
+
+@torch_compiler(fullgraph=False)
+def _stat_pass_forward_batch_ppca(
+    *,
+    whitenedx: Tensor,
+    spike_ixs: Tensor,
+    lut_ixs: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    weightsflat: Tensor | None,
+    Qnflat: Tensor,
+    Qnflatlut: Tensor,
+    n_lut: int,
+    n_phase_edges: int,
+    whitened_probe_bases: Tensor,
+    basis_mean_phase_edge_dots: Tensor,
+    basis_mean_phase_cross_dots: Tensor,
+    basis_phase_edge_dots: Tensor,
+    basis_phase_cross_dots: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    basis_resid_dots, cap_chol = _forward_woodbury_terms(
+        whitenedxsp=whitenedx[spike_ixs],
+        lut_ixs=lut_ixs,
+        phase_bin=phase_bin,
+        phase_bin_offset=phase_bin_offset,
+        whitened_probe_bases=whitened_probe_bases,
+        basis_mean_phase_edge_dots=basis_mean_phase_edge_dots,
+        basis_mean_phase_cross_dots=basis_mean_phase_cross_dots,
+        basis_phase_edge_dots=basis_phase_edge_dots,
+        basis_phase_cross_dots=basis_phase_cross_dots,
+    )
+    T = torch.cholesky_inverse(cap_chol)
+    ubar = T.bmm(basis_resid_dots[:, :, None])[:, :, 0]
+    hatubar = F.pad(ubar, (0, 1), value=1.0)
+
+    # Huber weights multiply E[u^]E[u^]' not T!
+    hatU = F.pad(T, (0, 1, 0, 1))
+    if weightsflat is None:
+        hatU.addcmul_(hatubar[:, :, None], hatubar[:, None, :])
+    else:
+        whatubar = hatubar * weightsflat[:, None]
+        hatU.addcmul_(whatubar[:, :, None], hatubar[:, None, :])
+    hatU *= Qnflatlut[:, None, None]
+
+    Ulut_lerp_edge, Ulut_lerp_cross = _accumulate_forward_Ulut(
+        hatU=hatU,
+        lut_ixs=lut_ixs,
+        phase_bin=phase_bin,
+        phase_bin_offset=phase_bin_offset,
+        n_lut=n_lut,
+        n_phase_edges=n_phase_edges,
+    )
+    hatubar.mul_(Qnflat[:, None])
+    return Ulut_lerp_edge, Ulut_lerp_cross, hatubar
+
+
+@torch_compiler(fullgraph=False)
+def _accumulate_forward_R(  # noqa: N802
+    *,
+    whitenedx: Tensor,
+    coefficients: Tensor,
+    spike_ixs: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    batch_local_lut_ixs: Tensor,
+    batch_local_lut_unit_ids: Tensor,
+    batch_local_swkrigweights: Tensor,
+    batch_local_srgeom_trunc_neighbs: Tensor,
+    n_units: int,
+    n_srgeom: int,
+) -> Tensor:
+    n = whitenedx.shape[0]
+    n_luts, n_phase_edges, max_probe_nc, max_trunc = batch_local_swkrigweights.shape
+    hat_dim = coefficients.shape[1]
+    feat_rank = whitenedx.shape[1] // max_probe_nc
+    hat_ix = torch.arange(hat_dim, device=whitenedx.device)
+    t = phase_bin_offset[:, None]
+    S = whitenedx.new_zeros((n_luts, n_phase_edges, hat_dim, n))
+    bix_ = batch_local_lut_ixs[:, None]
+    pix_ = phase_bin[:, None]
+    hix_ = hat_ix[None, :]
+    six_ = spike_ixs[:, None]
+    S.index_put_((bix_, pix_, hix_, six_), coefficients * (1.0 - t))
+    S.index_put_((bix_, pix_ + 1, hix_, six_), coefficients * t)
+    edge_sums = S.view(n_luts * n_phase_edges * hat_dim, n) @ whitenedx
+    del S
+    edge_sums = edge_sums.view(n_luts, n_phase_edges, hat_dim * feat_rank, max_probe_nc)
+    pulled_back = (edge_sums @ batch_local_swkrigweights).sum(dim=1)
+    pulled_back = pulled_back.view(n_luts, hat_dim, feat_rank, max_trunc)
+
+    R = whitenedx.new_zeros((n_units * (n_srgeom + 1), hat_dim, feat_rank))
+    R_ixs = torch.add(
+        batch_local_srgeom_trunc_neighbs,
+        batch_local_lut_unit_ids[:, None],
+        alpha=n_srgeom + 1,
+    )
+    R.index_add_(
+        0,
+        R_ixs.view(-1),
+        pulled_back.permute(0, 3, 1, 2).reshape(-1, hat_dim, feat_rank),
+    )
+    R = R.view(n_units, n_srgeom + 1, hat_dim, feat_rank)
+    return R[:, :n_srgeom]
 
 
 @databag
@@ -733,7 +1446,6 @@ def get_forward_datasets(
         zero_radius=refinement_cfg.cov_radius,
     )
     del resid_snips
-    noise.to(device=device)
     probe_neighb_cov = NeighborhoodCovariance.from_noise_and_neighborhoods(
         prgeom=pad_geom(geom, device=device),
         noise=noise,
@@ -760,12 +1472,13 @@ def get_forward_datasets(
     # this is v important! some reductions would take a ton of memory and be
     # quite slow if they didn't hit only a few neighborhoods at a time. this
     # sorting makes that happen.
-    train_order = drift_neighb_ids.numpy(force=True)[train_ixs.numpy()]
-    train_order = torch.from_numpy(np.argsort(train_order, kind="stable"))
+    train_order = torch.from_numpy(
+        np.argsort(drift_neighb_ids.numpy(force=True)[train_ixs.numpy()], kind="stable")
+    )
     train_ixs = train_ixs[train_order]
     if train_weights is not None:
         train_weights = train_weights[train_order]
-    del train_order, drift_neighb_ids
+    del train_order
 
     sorting = decrumb(sorting, min_size=refinement_cfg.min_count, flatten=True)
     assert sorting.n_units
@@ -790,6 +1503,7 @@ def get_forward_datasets(
         batch_size=refinement_cfg.eval_batch_size,
         neighb_cov=probe_neighb_cov,
         probe_neighb_ids=probe_neighbs.b.neighborhood_ids,
+        drift_neighb_ids=drift_neighb_ids,
         drift_phases=drift_phases,
     )
 
@@ -800,11 +1514,13 @@ def get_forward_datasets(
         neighb_cov=probe_neighb_cov,
     )
     _t_probe_neighb_ids = probe_neighbs.b.neighborhood_ids[train_ixs]
+    _t_drift_neighb_ids = drift_neighb_ids[train_ixs]
     _t_drift_phases = drift_phases[train_ixs]
     if pin:
         _t_whitenedx = _pinned_copy(_t_whitenedx)
         _t_noise_logliks = _pinned_copy(_t_noise_logliks)
         _t_probe_neighb_ids = _pinned_copy(_t_probe_neighb_ids)
+        _t_drift_neighb_ids = _pinned_copy(_t_drift_neighb_ids)
         _t_drift_phases = _pinned_copy(_t_drift_phases)
     train_data = TruncatedSpikeData.initialize_from_labels(
         n_candidates=n_candidates,
@@ -827,9 +1543,11 @@ def get_forward_datasets(
         whitenedx=_t_whitenedx,
         noise_logliks=_t_noise_logliks,
         probe_neighb_ids=_t_probe_neighb_ids,
+        drift_neighb_ids=_t_drift_neighb_ids,
         drift_phases=_t_drift_phases,
     )
-    del train_x, _t_whitenedx, _t_noise_logliks, _t_probe_neighb_ids, _t_drift_phases
+    del train_x, _t_whitenedx, _t_noise_logliks
+    del _t_probe_neighb_ids, _t_drift_neighb_ids, _t_drift_phases
 
     val_data = None
     if refinement_cfg.hold_out_criterion:
@@ -843,11 +1561,13 @@ def get_forward_datasets(
             neighb_cov=probe_neighb_cov,
         )
         _v_probe_neighb_ids = probe_neighbs.b.neighborhood_ids[val_ixs]
+        _v_drift_neighb_ids = drift_neighb_ids[val_ixs]
         _v_drift_phases = drift_phases[val_ixs]
         if pin:
             _v_whitenedx = _pinned_copy(_v_whitenedx)
             _v_noise_logliks = _pinned_copy(_v_noise_logliks)
             _v_probe_neighb_ids = _pinned_copy(_v_probe_neighb_ids)
+            _v_drift_neighb_ids = _pinned_copy(_v_drift_neighb_ids)
             _v_drift_phases = _pinned_copy(_v_drift_phases)
         val_data = TruncatedSpikeData.initialize_from_labels(
             n_candidates=val_n_candidates,
@@ -869,9 +1589,11 @@ def get_forward_datasets(
             whitenedx=_v_whitenedx,
             noise_logliks=_v_noise_logliks,
             probe_neighb_ids=_v_probe_neighb_ids,
+            drift_neighb_ids=_v_drift_neighb_ids,
             drift_phases=_v_drift_phases,
         )
-        del val_x, _v_whitenedx, _v_noise_logliks, _v_probe_neighb_ids, _v_drift_phases
+        del val_x, _v_whitenedx, _v_noise_logliks
+        del _v_probe_neighb_ids, _v_drift_neighb_ids, _v_drift_phases
 
     forward_datasets = ForwardDatasets(
         noise=noise,

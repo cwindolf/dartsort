@@ -1144,6 +1144,7 @@ class SpikeFeatures:
     CmoCooinvx: Tensor | None
     noise_logliks: Tensor
     probe_neighb_ids: Tensor | None
+    drift_neighb_ids: Tensor | None
     drift_phases: Tensor | None
 
 
@@ -1162,6 +1163,7 @@ class SpikeDataBatch:
     noise_logliks: Tensor
     CmoCooinvx: Tensor | None
     probe_neighb_ids: Tensor | None
+    drift_neighb_ids: Tensor | None
     drift_phases: Tensor | None
     candidate_count: int | None
     sample_weights: Tensor | None
@@ -1292,13 +1294,18 @@ class DenseSpikeData:
     CmoCooinvx: Tensor | None
     noise_logliks: Tensor
     probe_neighb_ids: Tensor | None
+    drift_neighb_ids: Tensor | None
     drift_phases: Tensor | None
     sample_weights: Tensor | None
     batch_size: int
 
     def __post_init__(self):
         assert (self.xt is None) == (self.CmoCooinvx is None)
-        assert (self.probe_neighb_ids is None) == (self.drift_phases is None)
+        assert (
+            (self.probe_neighb_ids is None)
+            == (self.drift_neighb_ids is None)
+            == (self.drift_phases is None)
+        )
 
     @property
     def N(self) -> int:  # noqa: N802
@@ -1320,6 +1327,7 @@ class DenseSpikeData:
             CmoCooinvx=_slice_or_none(self.CmoCooinvx, indices),
             noise_logliks=self.noise_logliks[indices],
             probe_neighb_ids=_slice_or_none(self.probe_neighb_ids, indices),
+            drift_neighb_ids=_slice_or_none(self.drift_neighb_ids, indices),
             drift_phases=_slice_or_none(self.drift_phases, indices),
             sample_weights=_slice_or_none(self.sample_weights, indices),
             batch_size=self.batch_size,
@@ -1517,6 +1525,7 @@ class ComponentBlockData:
                 noise_logliks=d.noise_logliks[sl],
                 CmoCooinvx=_slice_or_none(d.CmoCooinvx, sl),
                 probe_neighb_ids=_slice_or_none(d.probe_neighb_ids, sl),
+                drift_neighb_ids=_slice_or_none(d.drift_neighb_ids, sl),
                 drift_phases=_slice_or_none(d.drift_phases, sl),
                 candidates=candidates[sl],
                 sample_weights=_slice_or_none(d.sample_weights, sl),
@@ -1866,6 +1875,7 @@ class StreamingSpikeData(BatchedSpikeData):
         neighb_cov: NeighborhoodCovariance,
         batch_size: int = 512,
         probe_neighb_ids: Tensor | None = None,
+        drift_neighb_ids: Tensor | None = None,
         drift_phases: Tensor | None = None,
     ):
         # I must have explore adj == un_adj. Otherwise, update() should call
@@ -1891,14 +1901,18 @@ class StreamingSpikeData(BatchedSpikeData):
         self.neighb_cov = neighb_cov
         self.x = x
         self.proposals = None
-        assert (probe_neighb_ids is None) == (drift_phases is None)
-        if probe_neighb_ids is not None:
-            assert probe_neighb_ids.shape == (self.N,)
-            assert probe_neighb_ids.device == self.stable_neighb_ids.device
-        if drift_phases is not None:
-            assert drift_phases.shape == (self.N,)
-            assert drift_phases.device == self.stable_neighb_ids.device
+        assert (
+            (probe_neighb_ids is None)
+            == (drift_neighb_ids is None)
+            == (drift_phases is None)
+        )
+        for f in (probe_neighb_ids, drift_neighb_ids, drift_phases):
+            if f is None:
+                continue
+            assert f.shape == (self.N,)
+            assert f.device == self.stable_neighb_ids.device
         self.probe_neighb_ids = probe_neighb_ids
+        self.drift_neighb_ids = drift_neighb_ids
         self.drift_phases = drift_phases
 
     def update(
@@ -1958,6 +1972,7 @@ class StreamingSpikeData(BatchedSpikeData):
         assert self.proposals is not None
         candidates = self.proposals[neighb_ids]
         probe_neighb_ids = _slice_or_none(self.probe_neighb_ids, spike_indices)
+        drift_neighb_ids = _slice_or_none(self.drift_neighb_ids, spike_indices)
         drift_phases = _slice_or_none(self.drift_phases, spike_indices)
         if probe_neighb_ids is None:
             noise_neighb_ids = neighb_ids
@@ -1981,6 +1996,7 @@ class StreamingSpikeData(BatchedSpikeData):
             sample_weights=None,
             CmoCooinvx=None,
             probe_neighb_ids=probe_neighb_ids,
+            drift_neighb_ids=drift_neighb_ids,
             drift_phases=drift_phases,
             candidate_count=None,
         )
@@ -2008,6 +2024,7 @@ class TruncatedSpikeData(BatchedSpikeData):
         neighborhoods: SpikeNeighborhoods,
         sample_weights: Tensor | None,
         probe_neighb_ids: Tensor | None = None,
+        drift_neighb_ids: Tensor | None = None,
         drift_phases: Tensor | None = None,
         search_adj: Literal["top", "explore"] = "top",
         seed: int | np.random.Generator = 0,
@@ -2055,7 +2072,7 @@ class TruncatedSpikeData(BatchedSpikeData):
         assert neighborhoods.neighborhood_ids.shape == (self.N,)
         self.storage_device = whitenedx.device
         assert self.storage_device in (device, torch.device("cpu"))
-        for f in (xt, whitenedx, CmoCooinvx, noise_logliks, probe_neighb_ids, drift_phases):  # fmt: off
+        for f in (xt, whitenedx, CmoCooinvx, noise_logliks, probe_neighb_ids, drift_neighb_ids, drift_phases):  # fmt: off
             if f is None:
                 continue
             assert f.device == self.storage_device
@@ -2063,17 +2080,22 @@ class TruncatedSpikeData(BatchedSpikeData):
         assert (xt is None) == (CmoCooinvx is None)
         if xt is not None:
             assert whitenedx.shape == (self.N, xt.shape[1] * xt.shape[2])
-        assert (probe_neighb_ids is None) == (drift_phases is None)
-        if probe_neighb_ids is not None:
-            assert probe_neighb_ids.shape == (self.N,)
-        if drift_phases is not None:
-            assert drift_phases.shape == (self.N,)
+        assert (
+            (probe_neighb_ids is None)
+            == (drift_neighb_ids is None)
+            == (drift_phases is None)
+        )
+        for f in (probe_neighb_ids, drift_neighb_ids, drift_phases):
+            if f is None:
+                continue
+            assert f.shape == (self.N,)
 
         self.xt = xt
         self.whitenedx = whitenedx
         self.CmoCooinvx = CmoCooinvx
         self.noise_logliks = noise_logliks
         self.probe_neighb_ids = probe_neighb_ids
+        self.drift_neighb_ids = drift_neighb_ids
         self.drift_phases = drift_phases
         self.dense_slice_size_per_unit = dense_slice_size_per_unit
         self.search_adj = search_adj
@@ -2120,10 +2142,15 @@ class TruncatedSpikeData(BatchedSpikeData):
         CmoCooinvx: Tensor | None = None,
         noise_logliks: Tensor | None = None,
         probe_neighb_ids: Tensor | None = None,
+        drift_neighb_ids: Tensor | None = None,
         drift_phases: Tensor | None = None,
     ) -> Self:
         assert len(x) == len(neighborhoods.b.neighborhood_ids)
-        assert (probe_neighb_ids is None) == (drift_phases is None)
+        assert (
+            (probe_neighb_ids is None)
+            == (drift_neighb_ids is None)
+            == (drift_phases is None)
+        )
         if probe_neighb_ids is not None:
             assert xt is None
             assert CmoCooinvx is None
@@ -2160,6 +2187,7 @@ class TruncatedSpikeData(BatchedSpikeData):
             neighborhoods=neighborhoods,
             sample_weights=sample_weights,
             probe_neighb_ids=probe_neighb_ids,
+            drift_neighb_ids=drift_neighb_ids,
             drift_phases=drift_phases,
             seed=seed,
             batch_size=batch_size,
@@ -2280,6 +2308,7 @@ class TruncatedSpikeData(BatchedSpikeData):
             whitenedx=f.whitenedx,
             noise_logliks=f.noise_logliks,
             probe_neighb_ids=f.probe_neighb_ids,
+            drift_neighb_ids=f.drift_neighb_ids,
             drift_phases=f.drift_phases,
             sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             candidate_count=int(self.batch_candidate_counts[batch_index]),
@@ -2293,6 +2322,7 @@ class TruncatedSpikeData(BatchedSpikeData):
                 CmoCooinvx=_slice_or_none(self.CmoCooinvx, spike_indices),
                 noise_logliks=self.noise_logliks[spike_indices],
                 probe_neighb_ids=_slice_or_none(self.probe_neighb_ids, spike_indices),
+                drift_neighb_ids=_slice_or_none(self.drift_neighb_ids, spike_indices),
                 drift_phases=_slice_or_none(self.drift_phases, spike_indices),
             )
         if torch.is_tensor(spike_indices):
@@ -2304,6 +2334,7 @@ class TruncatedSpikeData(BatchedSpikeData):
             CmoCooinvx=_htod_or_none(self.CmoCooinvx, spike_indices, dev),
             noise_logliks=self.noise_logliks[spike_indices].to(dev, non_blocking=True),
             probe_neighb_ids=_htod_or_none(self.probe_neighb_ids, spike_indices, dev),
+            drift_neighb_ids=_htod_or_none(self.drift_neighb_ids, spike_indices, dev),
             drift_phases=_htod_or_none(self.drift_phases, spike_indices, dev),
         )
 
@@ -2319,6 +2350,7 @@ class TruncatedSpikeData(BatchedSpikeData):
             CmoCooinvx=f.CmoCooinvx,
             noise_logliks=f.noise_logliks,
             probe_neighb_ids=f.probe_neighb_ids,
+            drift_neighb_ids=f.drift_neighb_ids,
             drift_phases=f.drift_phases,
             sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             batch_size=self.batch_size,
@@ -2555,6 +2587,7 @@ class FullProposalDataView(BatchedSpikeData):
             whitenedx=f.whitenedx,
             noise_logliks=f.noise_logliks,
             probe_neighb_ids=f.probe_neighb_ids,
+            drift_neighb_ids=f.drift_neighb_ids,
             drift_phases=f.drift_phases,
             sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             candidate_count=None,
@@ -2665,8 +2698,8 @@ class TruncatedMixtureModel(BaseMixtureModel):
         self.lut_puff = lut_puff
         if noise_log_prop is not None:
             assert (
-                log_proportions.untyped_storage().data_ptr
-                != noise_log_prop.untyped_storage().data_ptr
+                log_proportions.untyped_storage().data_ptr()
+                != noise_log_prop.untyped_storage().data_ptr()
             )
         self.register_buffer("log_proportions", log_proportions)
         self.register_buffer_or_none("noise_log_prop", noise_log_prop)
@@ -3387,6 +3420,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
             sample_weights=None,
             CmoCooinvx=None,
             probe_neighb_ids=None,
+            drift_neighb_ids=None,
             drift_phases=None,
             candidate_count=candidate_count,
         )
