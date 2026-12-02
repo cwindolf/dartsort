@@ -38,6 +38,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     NamedTuple,
     Self,
@@ -2596,6 +2597,9 @@ class FullProposalDataView(BatchedSpikeData):
 
 class BaseMixtureModel(BModule):
     noise_log_prop: Tensor
+    lut: "NeighborhoodLUT"
+    lut_params: Any
+    LP_MIN = -1000.0
 
     def __init__(
         self,
@@ -2631,7 +2635,199 @@ class BaseMixtureModel(BModule):
     def score(self, data: DenseSpikeData, *, skip_noise: bool = False) -> Scores:
         raise NotImplementedError
 
+    def score_batch(
+        self,
+        batch: SpikeDataBatch,
+        *,
+        n_candidates: int,
+        allow_blanks: bool = False,
+        force_rank0: bool = False,
+    ) -> Scores:
+        raise NotImplementedError
+
+    def e_step(self, data, *, show_progress: bool = False, allow_blanks: bool = False):
+        raise NotImplementedError
+
+    def m_step(self, stats, *, skip_proportions: bool = False):
+        raise NotImplementedError
+
+    def update_lut(
+        self,
+        lut: NeighborhoodLUT,
+        *,
+        no_parameter_changes: bool = False,
+        puff: float | None = None,
+    ):
+        raise NotImplementedError
+
+    def _bad_numbers_error(self, elb: float | None, stats=None):
+        raise NotImplementedError
+
     # -- shared logic
+
+    def em(
+        self,
+        data: TruncatedSpikeData,
+        *,
+        show_progress: int = 1,
+        allow_blanks: bool = False,
+        min_iters: int | None = None,
+    ):
+        assert self.lut_params is not None
+        if show_progress:
+            iters = progrange(self.p.em_iters, desc="EM")
+        else:
+            iters = range(self.p.em_iters)
+        if min_iters is None:
+            min_iters = self.p.min_em_iters
+        elbos = []
+        for j in iters:
+            if pnoid:
+                self.lut_params.check()
+            if j and self.p.full_proposal_every and not j % self.p.full_proposal_every:
+                step_data = data.full_proposal_view(self.lut)
+            else:
+                step_data = data
+            eres = self.e_step(
+                step_data, show_progress=show_progress > 2, allow_blanks=allow_blanks
+            )
+            elb = eres.elbo.cpu().item()
+            if not math.isfinite(elb):
+                self._bad_numbers_error(elb, eres.stats)
+            elbos.append(elb)
+            if show_progress:
+                iters.set_description(f"EM(elbo={elb:.3f})")  # type: ignore
+            self.m_step(eres.stats)
+            lut_changed, lut = data.update(eres.candidates, self.unit_distance_matrix())
+            del lut_changed  # doesn't matter if it did or not, my parameters changed
+            self.update_lut(lut)
+            if j > min_iters and elbos[-1] - elbos[-2] < self.p.elbo_atol:
+                break
+
+        if logger.isEnabledFor(DARTSORTDEBUG) and len(elbos) > 1:
+            if len(elbos) > 8:
+                a = ", ".join(f"{x:0.4f}" for x in elbos[:4])
+                b = ", ".join(f"{x:0.4f}" for x in elbos[-4:])
+                elbstr = a + " ... " + b
+            else:
+                elbstr = ", ".join(f"{x:0.4f}" for x in elbos)
+            begend = elbos[-1] - elbos[0]
+            smalldif = np.diff(elbos).min()
+            bigdiff = np.diff(elbos).max()
+            logger.info(
+                f"EM elbos={elbstr}, with end-start={begend:0.3f} and biggest/smallest "
+                f"diffs {bigdiff:0.3f} and {smalldif:0.3f}. Ran for {len(elbos)} / "
+                f"{self.p.em_iters} iterations."
+            )
+        assert not self.p.em_iters or elbos[-1] > elbos[0] - 1e-3
+        return EMResult(elbos=elbos)
+
+    def soft_assign(
+        self,
+        *,
+        data: BatchedSpikeData,
+        needs_bootstrap: bool,
+        full_proposal_view: bool,
+        max_iter: int = 10,
+        show_progress: int = 0,
+        force_rank0: bool = False,
+    ) -> Scores:
+        """Run E steps until candidates converge, holding my LUT fixed.
+
+        TODO: full_proposal_view=True is cheap, converges in one iteration, and
+        supports all use cases. It would be best to remove needs_boostrap, and
+        maybe even ONLY support full_proposal_view=True. I think it's all I ever
+        use in this code.
+        """
+        # start by telling the data how to search
+        distances = self.unit_distance_matrix()
+        if full_proposal_view:
+            data.update_adjacency(n_units=self.n_units, un_adj_lut=self.lut)
+            target_data = data.full_proposal_view(self.lut)
+        elif needs_bootstrap:
+            # TODO cut this?
+            data.erase_candidates()
+            lut = data.bootstrap_candidates(distances=distances, un_adj_lut=self.lut)
+            assert lut.eq(self.lut)
+            # self.update_lut(lut, no_parameter_changes=True)
+            target_data = data
+        else:
+            target_data = data
+
+        # initialize storage for output on data's device
+        if data.candidates is None:
+            # streaming setting, assumption is that this is too big for device
+            dev = torch.device("cpu")
+        else:
+            dev = data.candidates.device
+        if self.p.robust_strategy == "none":
+            duties = None
+        elif self.p.robust_strategy == "huber":
+            duties = torch.full((data.N, data.n_candidates), torch.nan, device=dev)
+        else:
+            panic(self.p.robust_strategy)
+        scores = Scores(
+            log_liks=torch.empty((data.N, data.n_candidates + 1), device=dev),
+            responsibilities=torch.empty((data.N, data.n_candidates + 1), device=dev),
+            candidates=torch.full((data.N, data.n_candidates), -1, device=dev),
+            duties=duties,
+        )
+        assert scores.responsibilities is not None
+        assert max_iter >= 1
+        if show_progress > 1 and not data.proposal_is_complete:
+            iters = progrange(max_iter, desc="SoftAssign")
+            show_batch_progress = show_progress > 2 or data.proposal_is_complete
+        else:
+            iters = range(max_iter)
+            show_batch_progress = False
+        for it in iters:
+            for batch in target_data.batches(show_progress=show_batch_progress):
+                batch_scores = self.score_batch(
+                    batch,
+                    n_candidates=data.n_candidates,
+                    allow_blanks=True,
+                    force_rank0=force_rank0,
+                )
+                assert batch_scores.responsibilities is not None
+                bix = batch.batch
+                scores.candidates[bix] = batch_scores.candidates.to(dev)
+                scores.log_liks[bix] = batch_scores.log_liks.to(dev)
+                scores.responsibilities[bix] = batch_scores.responsibilities.to(dev)
+                if self.p.robust_strategy != "none":
+                    assert batch_scores.duties is not None
+                    assert scores.duties is not None
+                    scores.duties[bix] = batch_scores.duties.to(dev)
+
+            lut_changed, lut = data.update(
+                scores.candidates, distances, expand_lut=True, skip_explore=True
+            )
+            if lut_changed and target_data.proposal_is_complete:
+                # it can't actually change.
+                assert lut.eq(self.lut)
+            else:
+                self.update_lut(lut, no_parameter_changes=True)
+            if target_data.proposal_is_complete:
+                break
+            assert data.candidates is not None
+            is_final = it == max_iter - 1
+            if not is_final and torch.equal(
+                scores.candidates[:, : data.n_candidates],
+                data.candidates[:, : data.n_candidates],
+            ):
+                logger.dartsortdebug(f"Soft assign converged at iteration {it}.")
+                break
+
+        return scores
+
+    def _update_log_proportions_(self, resp_N: Tensor, noise_N: Tensor) -> Tensor:
+        lp = torch.concatenate([resp_N, noise_N[None]])
+        lp = F.log_softmax(lp.log_(), dim=0).clamp_(min=self.LP_MIN)
+        self.b.log_proportions.copy_(lp[:-1])
+        self.b.noise_log_prop.fill_(lp[-1])
+        if pnoid:
+            assert self.b.log_proportions.isfinite().all()
+            assert self.b.noise_log_prop.isfinite().all()
+        return lp
 
     def unit_distance_matrix(
         self, distance_kind: ComponentDistanceMetric | None = None
@@ -2669,7 +2865,6 @@ class BaseMixtureModel(BModule):
 
 
 class TruncatedMixtureModel(BaseMixtureModel):
-    LP_MIN = -1000.0
     MAX_BATCH_SPIKES = 2**18
 
     def __init__(
@@ -3018,63 +3213,6 @@ class TruncatedMixtureModel(BaseMixtureModel):
             block_elbos=block_elbos,
         )
 
-    def em(
-        self,
-        data: TruncatedSpikeData,
-        *,
-        show_progress: int = 1,
-        allow_blanks: bool = False,
-        min_iters: int | None = None,
-    ):
-        assert self.lut_params is not None
-        if show_progress:
-            iters = progrange(self.p.em_iters, desc="EM")
-        else:
-            iters = range(self.p.em_iters)
-        if min_iters is None:
-            min_iters = self.p.min_em_iters
-        elbos = []
-        for j in iters:
-            if pnoid:
-                self.lut_params.check()
-            if j and self.p.full_proposal_every and not j % self.p.full_proposal_every:
-                step_data = data.full_proposal_view(self.lut)
-            else:
-                step_data = data
-            eres = self.e_step(
-                step_data, show_progress=show_progress > 2, allow_blanks=allow_blanks
-            )
-            elb = eres.elbo.cpu().item()
-            if not math.isfinite(elb):
-                self._bad_numbers_error(elb, eres.stats)
-            elbos.append(elb)
-            if show_progress:
-                iters.set_description(f"EM(elbo={elb:.3f})")  # type: ignore
-            self.m_step(eres.stats)
-            lut_changed, lut = data.update(eres.candidates, self.unit_distance_matrix())
-            del lut_changed  # doesn't matter if it did or not, my parameters changed
-            self.update_lut(lut)
-            if j > min_iters and elbos[-1] - elbos[-2] < self.p.elbo_atol:
-                break
-
-        if logger.isEnabledFor(DARTSORTDEBUG) and len(elbos) > 1:
-            if len(elbos) > 8:
-                a = ", ".join(f"{x:0.4f}" for x in elbos[:4])
-                b = ", ".join(f"{x:0.4f}" for x in elbos[-4:])
-                elbstr = a + " ... " + b
-            else:
-                elbstr = ", ".join(f"{x:0.4f}" for x in elbos)
-            begend = elbos[-1] - elbos[0]
-            smalldif = np.diff(elbos).min()
-            bigdiff = np.diff(elbos).max()
-            logger.info(
-                f"EM elbos={elbstr}, with end-start={begend:0.3f} and biggest/smallest "
-                f"diffs {bigdiff:0.3f} and {smalldif:0.3f}. Ran for {len(elbos)} / "
-                f"{self.p.em_iters} iterations."
-            )
-        assert not self.p.em_iters or elbos[-1] > elbos[0] - 1e-3
-        return EMResult(elbos=elbos)
-
     def e_step(
         self,
         data: TruncatedSpikeData | FullProposalDataView,
@@ -3139,13 +3277,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
     ):
         if not skip_proportions:
             assert stats.noise_N is not None
-            lp = torch.concatenate([stats.resp_N, stats.noise_N[None]])
-            lp = F.log_softmax(lp.log_(), dim=0).clamp_(min=self.LP_MIN)
-            self.b.log_proportions.copy_(lp[:-1])
-            self.b.noise_log_prop.fill_(lp[-1])
-            if pnoid:
-                assert self.b.log_proportions.isfinite().all()
-                assert self.b.noise_log_prop.isfinite().all()
+            lp = self._update_log_proportions_(stats.resp_N, stats.noise_N)
         else:
             assert stats.noise_N is None
             lp = None
@@ -3508,103 +3640,6 @@ class TruncatedMixtureModel(BaseMixtureModel):
             lut_params=self.lut_params,
             eps=self.eps,
         )
-
-    def soft_assign(
-        self,
-        *,
-        data: BatchedSpikeData,
-        needs_bootstrap: bool,
-        full_proposal_view: bool,
-        max_iter: int = 10,
-        show_progress: int = 0,
-        force_rank0: bool = False,
-    ) -> Scores:
-        """Run E steps until candidates converge, holding my LUT fixed.
-
-        TODO: full_proposal_view=True is cheap, converges in one iteration, and
-        supports all use cases. It would be best to remove needs_boostrap, and
-        maybe even ONLY support full_proposal_view=True. I think it's all I ever
-        use in this code.
-        """
-        # start by telling the data how to search
-        distances = self.unit_distance_matrix()
-        if full_proposal_view:
-            data.update_adjacency(n_units=self.n_units, un_adj_lut=self.lut)
-            target_data = data.full_proposal_view(self.lut)
-        elif needs_bootstrap:
-            # TODO cut this?
-            data.erase_candidates()
-            lut = data.bootstrap_candidates(distances=distances, un_adj_lut=self.lut)
-            assert lut.eq(self.lut)
-            # self.update_lut(lut, no_parameter_changes=True)
-            target_data = data
-        else:
-            target_data = data
-
-        # initialize storage for output on data's device
-        if data.candidates is None:
-            # streaming setting, assumption is that this is too big for device
-            dev = torch.device("cpu")
-        else:
-            dev = data.candidates.device
-        if self.p.robust_strategy == "none":
-            duties = None
-        elif self.p.robust_strategy == "huber":
-            duties = torch.full((data.N, data.n_candidates), torch.nan, device=dev)
-        else:
-            panic(self.p.robust_strategy)
-        scores = Scores(
-            log_liks=torch.empty((data.N, data.n_candidates + 1), device=dev),
-            responsibilities=torch.empty((data.N, data.n_candidates + 1), device=dev),
-            candidates=torch.full((data.N, data.n_candidates), -1, device=dev),
-            duties=duties,
-        )
-        assert scores.responsibilities is not None
-        assert max_iter >= 1
-        if show_progress > 1 and not data.proposal_is_complete:
-            iters = progrange(max_iter, desc="SoftAssign")
-            show_batch_progress = show_progress > 2 or data.proposal_is_complete
-        else:
-            iters = range(max_iter)
-            show_batch_progress = False
-        for it in iters:
-            for batch in target_data.batches(show_progress=show_batch_progress):
-                batch_scores = self.score_batch(
-                    batch,
-                    n_candidates=data.n_candidates,
-                    allow_blanks=True,
-                    force_rank0=force_rank0,
-                )
-                assert batch_scores.responsibilities is not None
-                bix = batch.batch
-                scores.candidates[bix] = batch_scores.candidates.to(dev)
-                scores.log_liks[bix] = batch_scores.log_liks.to(dev)
-                scores.responsibilities[bix] = batch_scores.responsibilities.to(dev)
-                if self.p.robust_strategy != "none":
-                    assert batch_scores.duties is not None
-                    assert scores.duties is not None
-                    scores.duties[bix] = batch_scores.duties.to(dev)
-
-            lut_changed, lut = data.update(
-                scores.candidates, distances, expand_lut=True, skip_explore=True
-            )
-            if lut_changed and target_data.proposal_is_complete:
-                # it can't actually change.
-                assert lut.eq(self.lut)
-            else:
-                self.update_lut(lut, no_parameter_changes=True)
-            if target_data.proposal_is_complete:
-                break
-            assert data.candidates is not None
-            is_final = it == max_iter - 1
-            if not is_final and torch.equal(
-                scores.candidates[:, : data.n_candidates],
-                data.candidates[:, : data.n_candidates],
-            ):
-                logger.dartsortdebug(f"Soft assign converged at iteration {it}.")
-                break
-
-        return scores
 
     def update_lut(
         self,
@@ -8436,13 +8471,9 @@ def _score_batch(
     allow_blanks: bool = False,
     force_rank0: bool = False,
 ):
-    n, Ctot = candidates.shape
+    n = candidates.shape[0]
     assert whitenedx.shape[0] == n
     assert noise_logliks.shape == (n,)
-    not_fixed = fixed_responsibilities is None
-    do_resp = not_fixed and not skip_responsibility
-    if not not_fixed:
-        assert skip_noise
 
     if scands is None:
         scands = SparseCandidates.from_candidates_and_neighborhood_ids(
@@ -8452,11 +8483,6 @@ def _score_batch(
             static_size=static_size,
             allow_blanks=allow_blanks,
         )
-
-    lls = whitenedx.new_full((n, Ctot + int(not skip_noise)), fill_value=-torch.inf)
-    if not skip_noise:
-        lls[:, -1] = noise_logliks
-        lls[:, -1] += noise_log_prop
 
     if lut_params.signal_rank and not force_rank0:
         sparse_lls, sparse_weights = _calc_loglik_ppca(
@@ -8483,12 +8509,51 @@ def _score_batch(
             Linvmuo=lut_params.Linvmuo,
             huber_k=lut_params.huber_k,
         )
+    return _scores_from_sparse_log_liks(
+        sparse_lls=sparse_lls,
+        sparse_weights=sparse_weights,
+        scands=scands,
+        candidates=candidates,
+        noise_logliks=noise_logliks,
+        noise_log_prop=noise_log_prop,
+        n_candidates=n_candidates,
+        robust_strategy=robust_strategy,
+        fixed_responsibilities=fixed_responsibilities,
+        skip_responsibility=skip_responsibility,
+        skip_noise=skip_noise,
+    )
+
+
+def _scores_from_sparse_log_liks(
+    *,
+    sparse_lls: Tensor,
+    sparse_weights: Tensor | None,
+    scands: SparseCandidates,
+    candidates: Tensor,
+    noise_logliks: Tensor,
+    noise_log_prop: Tensor,
+    n_candidates: int,
+    robust_strategy: RobustnessStrategy,
+    fixed_responsibilities: Tensor | None,
+    skip_responsibility: bool,
+    skip_noise: bool,
+) -> Scores:
+    n, Ctot = candidates.shape
+    not_fixed = fixed_responsibilities is None
+    do_resp = not_fixed and not skip_responsibility
+    if not not_fixed:
+        assert skip_noise
+
+    lls = sparse_lls.new_full((n, Ctot + int(not skip_noise)), fill_value=-torch.inf)
+    if not skip_noise:
+        lls[:, -1] = noise_logliks
+        lls[:, -1] += noise_log_prop
     lls[scands.spike_ixs, scands.candidate_ixs] = sparse_lls
     del sparse_lls
     if sparse_weights is None:
         huber_weights = None
     else:
-        huber_weights = whitenedx.new_zeros((n, Ctot))
+        huber_weights = sparse_weights.new_zeros((n, Ctot))
         huber_weights[scands.spike_ixs, scands.candidate_ixs] = sparse_weights
     del sparse_weights
 

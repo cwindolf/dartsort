@@ -22,7 +22,6 @@ from ..util.internal_config import (
 )
 from ..util.interpolation_util import SpikeNeighborhoods, pad_geom
 from ..util.job_util import ensure_computation_config
-from ..util.logging_util import progrange
 from ..util.motion import MotionInfo
 from ..util.noise_util import KroneckerNoise
 from ..util.py_util import databag, panic
@@ -30,9 +29,9 @@ from ..util.spiketorch import spawn_torch_rg
 from ..util.torch_util import BModule, torch_compiler
 from .cluster_util import decrumb
 from .mixture import (
+    BadNumbersError,
     BaseMixtureModel,
     BatchLocalLUTs,
-    EMResult,
     FullProposalDataView,
     NeighborhoodCovariance,
     NeighborhoodLUT,
@@ -48,6 +47,7 @@ from .mixture import (
     _huber_twicerho_and_weight,
     _pick_search_size,
     _pinned_copy,
+    _scores_from_sparse_log_liks,
     _sparse_candidate_batches,
     _whiten_and_noise_score,
     labels_from_scores_,
@@ -101,15 +101,19 @@ def padded_srgeom(
     registered_geom: np.ndarray,
     pitch: float,
     kernel_truncation_radius_um: float,
+    srgeom_max_row_pitch_um: float,
 ) -> np.ndarray:
     """Superres geom, but padded to keep all neighborhoods the same (so they can cache)."""
     geom = geom.astype(np.float64)
     registered_geom = registered_geom.astype(np.float64)
-    n_pitches_pad = int(np.ceil((kernel_truncation_radius_um + pitch / 2) / pitch))
+    # pad with extra pitch for irregular probes
+    n_pitches_pad = int(np.ceil((kernel_truncation_radius_um + pitch / 2) / pitch)) + 1
     padded_rgeom = combine_shifted_geometries(
         registered_geom, pitch * np.arange(-n_pitches_pad, n_pitches_pad + 1)
     )
-    srgeom = superres_registered_geometry(geom, padded_rgeom)
+    srgeom = superres_registered_geometry(
+        geom, padded_rgeom, max_row_pitch_um=srgeom_max_row_pitch_um
+    )
     assert srgeom is not None
     return srgeom
 
@@ -454,6 +458,11 @@ class ForwardLUTParams(BModule):
             buf = getattr(self.b, name)
             buf.resize_(n_lut_new, *buf.shape[1:])
 
+    def check(self):
+        for name, buf in self.named_buffers():
+            if not buf.isfinite().all():
+                raise BadNumbersError(f"ForwardLUTParams blew up: {name}")
+
 
 def _update_forward_lut_mean_batch(
     lut_params: ForwardLUTParams,
@@ -731,8 +740,6 @@ class ForwardEStepResult:
 
 
 class ForwardMixtureModel(BaseMixtureModel):
-    LP_MIN = -1000.0
-
     def __init__(
         self,
         *,
@@ -1148,10 +1155,7 @@ class ForwardMixtureModel(BaseMixtureModel):
         assert self.footprints is not None
         if not skip_proportions:
             assert stats.noise_N is not None
-            lp = torch.concatenate([stats.resp_N, stats.noise_N[None]])
-            lp = F.log_softmax(lp.log_(), dim=0).clamp_(min=self.LP_MIN)
-            self.b.log_proportions.copy_(lp[:-1])
-            self.b.noise_log_prop.fill_(lp[-1])
+            self._update_log_proportions_(stats.resp_N, stats.noise_N)
 
         footprint_params = self._footprint_parameters()
         for u0 in range(0, self.n_units, solve_batch_size):
@@ -1183,76 +1187,23 @@ class ForwardMixtureModel(BaseMixtureModel):
             del L, R_footprint, soln
         self._set_footprint_parameters_(footprint_params)
 
-    def em(
-        self,
-        data: TruncatedSpikeData,
-        *,
-        show_progress: int = 1,
-        allow_blanks: bool = False,
-        min_iters: int | None = None,
-    ) -> EMResult:
-        # TODO: share with TMM
-        assert self.lut_params is not None
-        if show_progress:
-            iters = progrange(self.p.em_iters, desc="EM")
-        else:
-            iters = range(self.p.em_iters)
-        if min_iters is None:
-            min_iters = self.p.min_em_iters
-        elbos = []
-        for j in iters:
-            if j and self.p.full_proposal_every and not j % self.p.full_proposal_every:
-                step_data = data.full_proposal_view(self.lut)
-            else:
-                step_data = data
-            eres = self.e_step(
-                step_data, show_progress=show_progress > 2, allow_blanks=allow_blanks
-            )
-            elb = eres.elbo.cpu().item()
-            assert math.isfinite(elb)
-            elbos.append(elb)
-            if show_progress:
-                iters.set_description(f"EM(elbo={elb:.3f})")  # type: ignore
-            self.m_step(eres.stats)
-            lut_changed, lut = data.update(eres.candidates, self.unit_distance_matrix())
-            del lut_changed
-            self.update_lut(lut)
-            if j > min_iters and elbos[-1] - elbos[-2] < self.p.elbo_atol:
-                break
-        assert not self.p.em_iters or elbos[-1] > elbos[0] - 1e-3
-        return EMResult(elbos=elbos)
-
-    def soft_assign(
-        self, *, data: TruncatedSpikeData, show_progress: bool = False
-    ) -> Scores:
-        # TODO: share with TMM
-        assert self.p.robust_strategy == "none"
-        assert data.candidates is not None
-        distances = self.unit_distance_matrix()
-        data.update_adjacency(n_units=self.n_units, un_adj_lut=self.lut)
-        target_data = data.full_proposal_view(self.lut)
-        assert target_data.proposal_is_complete
-        dev = data.candidates.device
-        scores = Scores(
-            log_liks=torch.empty((data.N, data.n_candidates + 1), device=dev),
-            responsibilities=torch.empty((data.N, data.n_candidates + 1), device=dev),
-            candidates=torch.full((data.N, data.n_candidates), -1, device=dev),
-            duties=None,
-        )
-        assert scores.responsibilities is not None
-        for batch in target_data.batches(show_progress=show_progress):
-            batch_scores = self.score_batch(
-                batch, n_candidates=data.n_candidates, allow_blanks=True
-            )
-            assert batch_scores.responsibilities is not None
-            scores.candidates[batch.batch] = batch_scores.candidates.to(dev)
-            scores.log_liks[batch.batch] = batch_scores.log_liks.to(dev)
-            scores.responsibilities[batch.batch] = batch_scores.responsibilities.to(dev)
-        lut_changed, lut = data.update(
-            scores.candidates, distances, expand_lut=True, skip_explore=True
-        )
-        assert not lut_changed or lut.eq(self.lut)
-        return scores
+    def _bad_numbers_error(
+        self, elb: float | None, stats: ForwardSufficientStatistics | None = None
+    ):
+        msg =f"Forward mixture blew up (elbo: {elb}).\n"
+        mean_f = self.b.means.isfinite().all(dim=1)
+        if not mean_f.all():
+            msg += f" - {mean_f.logical_not().sum()} bad means.\n"
+        prop_f = self.b.log_proportions.isfinite()
+        if not prop_f.all():
+            msg += f" - {prop_f.logical_not().sum()} bad props.\n"
+        if not self.b.noise_log_prop.isfinite():
+            msg += f" - noise prop {self.b.noise_log_prop.item()}.\n"
+        if self.signal_rank:
+            basis_f = self.b.bases.isfinite().all(dim=(1, 2))
+            if not basis_f.all():
+                msg += f" - {basis_f.logical_not().sum()} bad bases.\n"
+        raise BadNumbersError(msg)
 
     def _footprint_parameters(self) -> Tensor:
         assert self.footprints is not None
@@ -1306,13 +1257,9 @@ def _score_forward_batch(
     allow_blanks: bool = False,
     force_rank0: bool = False,
 ):
-    n, Ctot = candidates.shape
+    n = candidates.shape[0]
     assert whitenedx.shape[0] == n
     assert noise_logliks.shape == (n,)
-    not_fixed = fixed_responsibilities is None
-    do_resp = not_fixed and not skip_responsibility
-    if not not_fixed:
-        assert skip_noise
 
     if scands is None:
         scands = SparseCandidates.from_candidates_and_neighborhood_ids(
@@ -1322,11 +1269,6 @@ def _score_forward_batch(
             static_size=static_size,
             allow_blanks=allow_blanks,
         )
-
-    lls = whitenedx.new_full((n, Ctot + int(not skip_noise)), fill_value=-torch.inf)
-    if not skip_noise:
-        lls[:, -1] = noise_logliks
-        lls[:, -1] += noise_log_prop
 
     probe_ixs = probe_neighb_ids[scands.spike_ixs]
     if lut_params.signal_rank and not force_rank0:
@@ -1365,53 +1307,18 @@ def _score_forward_batch(
         )
     del probe_ixs
 
-    # TODO: share below with tmm?
-    lls[scands.spike_ixs, scands.candidate_ixs] = sparse_lls
-    del sparse_lls
-    if sparse_weights is None:
-        huber_weights = None
-    else:
-        huber_weights = whitenedx.new_zeros((n, Ctot))
-        huber_weights[scands.spike_ixs, scands.candidate_ixs] = sparse_weights
-    del sparse_weights
-
-    if do_resp:
-        n_top = min(n_candidates, Ctot)
-        toplls, topinds = torch.topk(lls[:, :-1], n_top, dim=1)
-        candidates = candidates.take_along_dim(indices=topinds, dim=1)
-        if huber_weights is not None:
-            huber_weights = huber_weights.take_along_dim(indices=topinds, dim=1)
-        if n_top < n_candidates:
-            n_pad = n_candidates - n_top
-            toplls = F.pad(toplls, (0, n_pad), value=-torch.inf)
-            candidates = F.pad(candidates, (0, n_pad), value=-1)
-            if huber_weights is not None:
-                huber_weights = F.pad(huber_weights, (0, n_pad), value=0.0)
-        toplls = torch.concatenate((toplls, lls[:, -1:]), dim=1)
-    else:
-        toplls = lls
-    del lls
-
-    if robust_strategy == "huber":
-        assert huber_weights is not None
-        assert huber_weights.shape == candidates.shape
-        candidate_duties = huber_weights
-    elif robust_strategy == "none":
-        assert huber_weights is None
-        candidate_duties = None
-    else:
-        panic(robust_strategy)
-
-    if do_resp:
-        responsibilities = torch.softmax(toplls, dim=1)
-    else:
-        responsibilities = fixed_responsibilities
-
-    return Scores(
-        log_liks=toplls,
-        responsibilities=responsibilities,
+    return _scores_from_sparse_log_liks(
+        sparse_lls=sparse_lls,
+        sparse_weights=sparse_weights,
+        scands=scands,
         candidates=candidates,
-        duties=candidate_duties,
+        noise_logliks=noise_logliks,
+        noise_log_prop=noise_log_prop,
+        n_candidates=n_candidates,
+        robust_strategy=robust_strategy,
+        fixed_responsibilities=fixed_responsibilities,
+        skip_responsibility=skip_responsibility,
+        skip_noise=skip_noise,
     )
 
 
@@ -2332,6 +2239,7 @@ def instantiate_and_bootstrap_forward_mixture(
     kernel_length_scale_um: float = 100.0,
     kernel_truncation_radius_um: float = 60.0,
     kernel_phase_bins: int = 16,
+    srgeom_max_row_pitch_um: float = 21.0,
 ) -> ForwardMixtureAndDatasets:
     rg = np.random.default_rng(seed)
     computation_cfg = ensure_computation_config(computation_cfg)
@@ -2348,7 +2256,11 @@ def instantiate_and_bootstrap_forward_mixture(
     train_data = fwd.train_data
     train_data.ensure_coverage(allow_new_units=True)
     srgeom = padded_srgeom(
-        motion.geom, motion.rgeom, motion.pitch, kernel_truncation_radius_um
+        motion.geom,
+        motion.rgeom,
+        motion.pitch,
+        kernel_truncation_radius_um,
+        srgeom_max_row_pitch_um,
     )
     neighb_kernel = NeighborhoodMaternKernel.from_geometry(
         geom=motion.geom,
@@ -2377,7 +2289,9 @@ def instantiate_and_bootstrap_forward_mixture(
     if refinement_cfg.signal_rank:
         if refinement_cfg.initialize_at_rank_0:
             model.em(train_data)
-            scores = model.soft_assign(data=train_data)
+            scores = model.soft_assign(
+                data=train_data, full_proposal_view=True, needs_bootstrap=False
+            )
         else:
             assert train_data.candidates is not None
             scores = _one_hot_label_scores(train_data.candidates[:, 0])
