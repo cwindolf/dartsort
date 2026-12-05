@@ -302,6 +302,7 @@ class DARTsortAnalysis:
         )
         analyzer.compute("quality_metrics", metric_names=quality_metrics)
         qc_df = analyzer.get_extension("quality_metrics").get_data()
+        qc_df = qc_df.fillna({"sliding_rp_violation": 0.0})
 
         return cls(
             sorting=sorting,
