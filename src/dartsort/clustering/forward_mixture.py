@@ -50,7 +50,7 @@ from .mixture import (
     TMMParams,
     TruncatedKmeanspp,
     TruncatedSpikeData,
-    _count_batch,
+    _add_counts_,
     _huber_twicerho_and_weight,
     _neighb_relative_index,
     _pick_search_size,
@@ -817,44 +817,37 @@ class ForwardSufficientStatistics:
         n_phase_edges: int,
         skip_noise: bool,
         device: torch.device,
-        count_dtype=torch.double,
     ) -> Self:
         hat_dim = signal_rank + 1
         if skip_noise:
             noise_N = None
         else:
-            noise_N = torch.zeros((), device=device, dtype=count_dtype)
+            noise_N = torch.zeros((), device=device, dtype=torch.double)
         return cls(
             noise_N=noise_N,
-            resp_N=torch.zeros((n_units,), device=device, dtype=count_dtype),
-            N=torch.zeros((n_units,), device=device, dtype=count_dtype),
-            Nlut=torch.zeros((n_lut,), device=device, dtype=count_dtype),
-            R=torch.zeros((n_units, n_srgeom, hat_dim, feature_rank), device=device),
+            resp_N=torch.zeros((n_units,), device=device, dtype=torch.double),
+            N=torch.zeros((n_units,), device=device, dtype=torch.double),
+            Nlut=torch.zeros((n_lut,), device=device, dtype=torch.double),
+            R=torch.zeros(
+                (n_units, n_srgeom + 1, hat_dim, feature_rank), device=device
+            ),
             Ulut_lerp_edge=torch.zeros(
-                (n_lut, n_phase_edges, hat_dim, hat_dim), device=device
+                (n_lut, n_phase_edges, hat_dim, hat_dim),
+                device=device,
+                dtype=torch.double,
             ),
             Ulut_lerp_cross=torch.zeros(
-                (n_lut, n_phase_edges - 1, hat_dim, hat_dim), device=device
+                (n_lut, n_phase_edges - 1, hat_dim, hat_dim),
+                device=device,
+                dtype=torch.double,
             ),
         )
 
-    def combine(self, other: "ForwardSufficientStatistics", eps: Tensor):
-        self.resp_N += other.resp_N
-        self.N += other.N
-        w_N = other.N.div_(self.N.clamp(min=eps))
-        self.Nlut += other.Nlut
-
-        self.R += other.R.sub_(self.R).mul_(w_N[:, None, None, None])
-
-        if self.noise_N is not None:
-            assert other.noise_N is not None
-            self.noise_N += other.noise_N
-
-        w_Nlut = other.Nlut.div_(self.Nlut.clamp(min=eps))[:, None, None, None]
-        du = other.Ulut_lerp_edge.sub_(self.Ulut_lerp_edge).mul_(w_Nlut)
-        self.Ulut_lerp_edge += du
-        du = other.Ulut_lerp_cross.sub_(self.Ulut_lerp_cross).mul_(w_Nlut)
-        self.Ulut_lerp_cross += du
+    def sums_to_means_(self, eps: Tensor):
+        self.R = self.R[:, :-1].div_(self.N.clamp(min=eps)[:, None, None, None])
+        Nlut = self.Nlut.clamp(min=eps)[:, None, None, None]
+        self.Ulut_lerp_edge = self.Ulut_lerp_edge.div_(Nlut).float()
+        self.Ulut_lerp_cross = self.Ulut_lerp_cross.div_(Nlut).float()
 
 
 class ForwardMixtureModel(BaseMixtureModel):
@@ -1059,7 +1052,7 @@ class ForwardMixtureModel(BaseMixtureModel):
                 candidates=batch_labels,
                 duties=None,
             )
-            stats.combine(self.estep_stats_batch(batch, label_scores), eps=self.eps)
+            self.estep_stats_batch_(stats, batch, label_scores)
         self.m_step(stats, skip_proportions=True)
         self.update_lut(label_lut)
         return self
@@ -1187,18 +1180,18 @@ class ForwardMixtureModel(BaseMixtureModel):
             force_rank0=force_rank0,
         )
 
-    def estep_stats_batch(
+    def estep_stats_batch_(
         self,
+        stats: ForwardSufficientStatistics,
         batch: SpikeDataBatch,
         scores: Scores,
         *,
         scands: SparseCandidates | None = None,
         local_luts: BatchLocalLUTs | None = None,
         allow_blanks: bool = False,
-    ) -> ForwardSufficientStatistics:
+    ):
         assert self.lut_params is not None
         assert batch.drift_neighb_ids is not None
-        assert batch.drift_phases is not None
         assert scores.responsibilities is not None
         if scands is None:
             [(scands, local_luts)] = _sparse_candidate_batches(
@@ -1217,24 +1210,16 @@ class ForwardMixtureModel(BaseMixtureModel):
             mstep_weights = None
         else:
             panic(self.p.robust_strategy)
-        phase_bin, phase_bin_offset = self.neighb_kernel.drift_phase_bins(
-            batch.drift_phases
-        )
-        return _stat_pass_forward_batch(
-            whitenedx=batch.whitenedx,
-            phase_bin=phase_bin,
-            phase_bin_offset=phase_bin_offset,
-            responsibilities=scores.responsibilities,
+        _stat_pass_forward_batch_(
+            stats,
+            batch=batch,
+            scores=scores,
             mstep_weights=mstep_weights,
-            sample_weights=batch.sample_weights,
             scands=scands,
             local_luts=local_luts,
-            n_candidates=scores.candidates.shape[1],
-            n_units=self.n_units,
             lut_params=self.lut_params,
             neighb_kernel=self.neighb_kernel,
             drift_neighbs=self.drift_neighbs,
-            eps=self.eps,
         )
 
     def m_step(
@@ -1246,6 +1231,7 @@ class ForwardMixtureModel(BaseMixtureModel):
         solve_batch_size: int = 64,
     ):
         assert self.footprints is not None
+        stats.sums_to_means_(self.eps)
         if not skip_proportions:
             assert stats.noise_N is not None
             self._update_log_proportions_(stats.resp_N, stats.noise_N)
@@ -1379,11 +1365,8 @@ class ForwardMixtureModel(BaseMixtureModel):
                 candidates=batch.candidates,
                 duties=None,
             )
-            stats.combine(
-                model.estep_stats_batch(
-                    batch, scores, scands=scands, local_luts=local_luts
-                ),
-                eps=model.eps,
+            model.estep_stats_batch_(
+                stats, batch, scores, scands=scands, local_luts=local_luts
             )
         model.m_step(stats, skip_proportions=True)
         model.update_lut(model.lut)
@@ -1756,33 +1739,6 @@ def _forward_woodbury_terms(
     return basis_resid_dots, cap_chol
 
 
-@torch_compiler(fullgraph=False)
-def _accumulate_forward_Ulut(  # noqa: N802
-    *,
-    hatU: Tensor,
-    lut_ixs: Tensor,
-    phase_bin: Tensor,
-    phase_bin_offset: Tensor,
-    n_lut: int,
-    n_phase_edges: int,
-) -> tuple[Tensor, Tensor]:
-    hat_dim = hatU.shape[1]
-    t = phase_bin_offset[:, None, None]
-
-    Ulut_lerp_edge = hatU.new_zeros((n_lut * n_phase_edges, hat_dim, hat_dim))
-    iphase0 = torch.add(phase_bin, lut_ixs, alpha=n_phase_edges)
-    Ulut_lerp_edge.index_add_(0, iphase0, hatU * (1.0 - t).square())
-    Ulut_lerp_edge.index_add_(0, iphase0 + 1, hatU * t.square())
-
-    Ulut_lerp_cross = hatU.new_zeros((n_lut * (n_phase_edges - 1), hat_dim, hat_dim))
-    iphase2 = torch.add(phase_bin, lut_ixs, alpha=n_phase_edges - 1)
-    Ulut_lerp_cross.index_add_(0, iphase2, hatU * (t * (1.0 - t)))
-
-    Ulut_lerp_edge = Ulut_lerp_edge.view(n_lut, n_phase_edges, hat_dim, hat_dim)
-    Ulut_lerp_cross = Ulut_lerp_cross.view(n_lut, n_phase_edges - 1, hat_dim, hat_dim)
-    return Ulut_lerp_edge, Ulut_lerp_cross
-
-
 # After whitening, we want to compute the likelihood of x' ~ N(m, I + V'V), where
 # the dimensions of m and V are (RD,) and (M, RD). m and V are interpolated
 # across phase bin edges to the spike's continuous offset and whitened.
@@ -1888,79 +1844,91 @@ def _calc_loglik_forward_ppca(
     return ll, weight
 
 
-def _stat_pass_forward_batch(
+def _stat_pass_forward_batch_(
+    stats: ForwardSufficientStatistics,
     *,
-    whitenedx: Tensor,
-    phase_bin: Tensor,
-    phase_bin_offset: Tensor,
-    responsibilities: Tensor,
+    batch: SpikeDataBatch,
+    scores: Scores,
     mstep_weights: Tensor | None,
-    sample_weights: Tensor | None,
     scands: SparseCandidates,
     local_luts: BatchLocalLUTs,
-    n_candidates: int,
-    n_units: int,
     lut_params: ForwardLUTParams,
     neighb_kernel: NeighborhoodMaternKernel,
     drift_neighbs: DriftNeighborhoods,
-    eps: Tensor,
-) -> ForwardSufficientStatistics:
+):
+    assert batch.drift_phases is not None
+    responsibilities = scores.responsibilities
+    assert responsibilities is not None
     n = responsibilities.shape[0]
+    n_candidates = scores.candidates.shape[1]
     if mstep_weights is not None:
         assert mstep_weights.shape == (n, n_candidates)
-    if sample_weights is not None:
-        assert sample_weights.shape == (n,)
-        responsibilities = responsibilities * sample_weights[:, None]
+    if batch.sample_weights is not None:
+        assert batch.sample_weights.shape == (n,)
+        responsibilities = responsibilities * batch.sample_weights[:, None]
     if mstep_weights is None:
         weightsflat = None
     else:
         weightsflat = mstep_weights[scands.spike_ixs, scands.candidate_ixs]
-    noise_N, resp_N, N, Nlut, Qnflat, Qnflatlut = _count_batch(
+    Qflat, QWflat = _add_counts_(
+        stats,
         responsibilities=responsibilities,
         weightsflat=weightsflat,
+        scands=scands,
         n_candidates=n_candidates,
-        spike_ixs=scands.spike_ixs,
-        candidate_ixs=scands.candidate_ixs,
-        unit_ixs=scands.unit_ixs,
-        lut_ixs=scands.lut_ixs,
-        n_units=n_units,
-        n_lut=lut_params.n_lut,
-        eps=eps,
     )
-    n_phase_edges = neighb_kernel.kernel_phase_bins + 1
+    phase_bin, phase_bin_offset = neighb_kernel.drift_phase_bins(batch.drift_phases)
     q = phase_bin[scands.spike_ixs]
     t = phase_bin_offset[scands.spike_ixs]
     if lut_params.signal_rank:
         assert lut_params.whitened_probe_bases is not None
-        Ulut_lerp_edge, Ulut_lerp_cross, coefficients = _stat_pass_forward_batch_ppca(
-            whitenedx=whitenedx,
-            spike_ixs=scands.spike_ixs,
+        basis_resid_dots, cap_chol = _forward_woodbury_terms(
+            whitenedxsp=batch.whitenedx[scands.spike_ixs],
             lut_ixs=scands.lut_ixs,
             phase_bin=q,
             phase_bin_offset=t,
-            weightsflat=weightsflat,
-            Qnflat=Qnflat,
-            Qnflatlut=Qnflatlut,
-            n_lut=lut_params.n_lut,
-            n_phase_edges=n_phase_edges,
             whitened_probe_bases=lut_params.b.whitened_probe_bases,
             basis_mean_phase_edge_dots=lut_params.b.basis_mean_phase_edge_dots,
             basis_mean_phase_cross_dots=lut_params.b.basis_mean_phase_cross_dots,
             basis_phase_edge_dots=lut_params.b.basis_phase_edge_dots,
             basis_phase_cross_dots=lut_params.b.basis_phase_cross_dots,
         )
+        T = torch.cholesky_inverse(cap_chol)
+        ubar = T.bmm(basis_resid_dots[:, :, None])[:, :, 0]
+        hatubar = F.pad(ubar, (0, 1), value=1.0)
+
+        # Huber weights multiply E[u^]E[u^]' not T!
+        hatU = F.pad(T, (0, 1, 0, 1))
+        if weightsflat is None:
+            hatU.addcmul_(hatubar[:, :, None], hatubar[:, None, :])
+        else:
+            whatubar = hatubar * weightsflat[:, None]
+            hatU.addcmul_(whatubar[:, :, None], hatubar[:, None, :])
+        hatU *= Qflat[:, None, None]
+        coefficients = hatubar.mul_(QWflat[:, None])
     else:
-        Ulut_lerp_edge, Ulut_lerp_cross = _accumulate_forward_Ulut(
-            hatU=Qnflatlut[:, None, None],
-            lut_ixs=scands.lut_ixs,
-            phase_bin=q,
-            phase_bin_offset=t,
-            n_lut=lut_params.n_lut,
-            n_phase_edges=n_phase_edges,
-        )
-        coefficients = Qnflat[:, None]
-    R = _accumulate_forward_R(
-        whitenedx=whitenedx,
+        hatU = Qflat[:, None, None]
+        coefficients = QWflat[:, None]
+
+    n_phase_edges = neighb_kernel.kernel_phase_bins + 1
+    hat_dim = hatU.shape[1]
+    Ulut_lerp_edge = stats.Ulut_lerp_edge.view(-1, hat_dim, hat_dim)
+    iphase0 = torch.add(q, scands.lut_ixs, alpha=n_phase_edges)
+    Ulut_lerp_edge.index_add_(
+        0, iphase0, (hatU * (1.0 - t).square()[:, None, None]).double()
+    )
+    Ulut_lerp_edge.index_add_(
+        0, iphase0 + 1, (hatU * t.square()[:, None, None]).double()
+    )
+    Ulut_lerp_cross = stats.Ulut_lerp_cross.view(-1, hat_dim, hat_dim)
+    iphase2 = torch.add(q, scands.lut_ixs, alpha=n_phase_edges - 1)
+    Ulut_lerp_cross.index_add_(
+        0, iphase2, (hatU * (t * (1.0 - t))[:, None, None]).double()
+    )
+
+    _accumulate_forward_R_(
+        stats.R,
+        whitenedx=batch.whitenedx,
         coefficients=coefficients,
         spike_ixs=scands.spike_ixs,
         phase_bin=q,
@@ -1973,77 +1941,11 @@ def _stat_pass_forward_batch(
         batch_local_srgeom_trunc_neighbs=neighb_kernel.b.srgeom_trunc_neighbs[
             local_luts.neighb_ids
         ],
-        n_units=n_units,
-        n_srgeom=neighb_kernel.b.srgeom.shape[0],
-    )
-    return ForwardSufficientStatistics(
-        noise_N=noise_N,
-        resp_N=resp_N,
-        N=N,
-        Nlut=Nlut,
-        R=R,
-        Ulut_lerp_edge=Ulut_lerp_edge,
-        Ulut_lerp_cross=Ulut_lerp_cross,
     )
 
 
-@torch_compiler(fullgraph=False)
-def _stat_pass_forward_batch_ppca(
-    *,
-    whitenedx: Tensor,
-    spike_ixs: Tensor,
-    lut_ixs: Tensor,
-    phase_bin: Tensor,
-    phase_bin_offset: Tensor,
-    weightsflat: Tensor | None,
-    Qnflat: Tensor,
-    Qnflatlut: Tensor,
-    n_lut: int,
-    n_phase_edges: int,
-    whitened_probe_bases: Tensor,
-    basis_mean_phase_edge_dots: Tensor,
-    basis_mean_phase_cross_dots: Tensor,
-    basis_phase_edge_dots: Tensor,
-    basis_phase_cross_dots: Tensor,
-) -> tuple[Tensor, Tensor, Tensor]:
-    basis_resid_dots, cap_chol = _forward_woodbury_terms(
-        whitenedxsp=whitenedx[spike_ixs],
-        lut_ixs=lut_ixs,
-        phase_bin=phase_bin,
-        phase_bin_offset=phase_bin_offset,
-        whitened_probe_bases=whitened_probe_bases,
-        basis_mean_phase_edge_dots=basis_mean_phase_edge_dots,
-        basis_mean_phase_cross_dots=basis_mean_phase_cross_dots,
-        basis_phase_edge_dots=basis_phase_edge_dots,
-        basis_phase_cross_dots=basis_phase_cross_dots,
-    )
-    T = torch.cholesky_inverse(cap_chol)
-    ubar = T.bmm(basis_resid_dots[:, :, None])[:, :, 0]
-    hatubar = F.pad(ubar, (0, 1), value=1.0)
-
-    # Huber weights multiply E[u^]E[u^]' not T!
-    hatU = F.pad(T, (0, 1, 0, 1))
-    if weightsflat is None:
-        hatU.addcmul_(hatubar[:, :, None], hatubar[:, None, :])
-    else:
-        whatubar = hatubar * weightsflat[:, None]
-        hatU.addcmul_(whatubar[:, :, None], hatubar[:, None, :])
-    hatU *= Qnflatlut[:, None, None]
-
-    Ulut_lerp_edge, Ulut_lerp_cross = _accumulate_forward_Ulut(
-        hatU=hatU,
-        lut_ixs=lut_ixs,
-        phase_bin=phase_bin,
-        phase_bin_offset=phase_bin_offset,
-        n_lut=n_lut,
-        n_phase_edges=n_phase_edges,
-    )
-    hatubar.mul_(Qnflat[:, None])
-    return Ulut_lerp_edge, Ulut_lerp_cross, hatubar
-
-
-@torch_compiler(fullgraph=False)
-def _accumulate_forward_R(  # noqa: N802
+def _accumulate_forward_R_(  # noqa: N802
+    R: Tensor,
     *,
     whitenedx: Tensor,
     coefficients: Tensor,
@@ -2054,9 +1956,7 @@ def _accumulate_forward_R(  # noqa: N802
     batch_local_lut_unit_ids: Tensor,
     batch_local_swkrigweights: Tensor,
     batch_local_srgeom_trunc_neighbs: Tensor,
-    n_units: int,
-    n_srgeom: int,
-) -> Tensor:
+):
     n = whitenedx.shape[0]
     n_luts, n_phase_edges, max_probe_nc, max_trunc = batch_local_swkrigweights.shape
     hat_dim = coefficients.shape[1]
@@ -2076,19 +1976,16 @@ def _accumulate_forward_R(  # noqa: N802
     deterped = (edge_sums @ batch_local_swkrigweights).sum(dim=1)
     deterped = deterped.view(n_luts, hat_dim, feat_rank, max_trunc)
 
-    R = whitenedx.new_zeros((n_units * (n_srgeom + 1), hat_dim, feat_rank))
     R_ixs = torch.add(
         batch_local_srgeom_trunc_neighbs,
         batch_local_lut_unit_ids[:, None],
-        alpha=n_srgeom + 1,
+        alpha=R.shape[1],
     )
-    R.index_add_(
+    R.flatten(0, 1).index_add_(
         0,
         R_ixs.view(-1),
         deterped.permute(0, 3, 1, 2).reshape(-1, hat_dim, feat_rank),
     )
-    R = R.view(n_units, n_srgeom + 1, hat_dim, feat_rank)
-    return R[:, :n_srgeom]
 
 
 def _assemble_forward_L(  # noqa: N802
@@ -2357,30 +2254,46 @@ def _initialize_forward_bases(
     basis_prior_std: float,
     rank: int,
     eps: float = 1e-5,
+    prec_rtol: float = 1e-8,
 ) -> Tensor:
     """Initialize bases with a GEVP
 
     This solves a PPCA-like problem on "deterpolated" residuals with a ridge term
     from the Matern prior.
+
+    For numerical reasons, the problem is solved in the numerical range of "prec",
+    and that range is done on CPU because torch float32 eigh is weird.
     """
     g = prec.shape[0]
     feat_rank = gram.shape[0] // g
     assert gram.shape == (feat_rank * g, feat_rank * g)
     dtype = gram.dtype
-    eye_feat = torch.eye(feat_rank, dtype=torch.float64, device=gram.device)
-    eye_g = torch.eye(g, dtype=torch.float64, device=gram.device)
     prec = prec.double()
     # gevp rhs: deterped noise prec plus prior basis prec
     post_prec = prec + footprint_kernel_inv.double() / basis_prior_std**2
     post_prec_chol = torch.linalg.cholesky(post_prec)
-    post_prec_spatial_whitener = torch.linalg.solve_triangular(
-        post_prec_chol, eye_g, upper=False
-    ).contiguous()
-    post_prec_whitener = torch.kron(eye_feat, post_prec_spatial_whitener)
-    gram = gram.double() - torch.kron(eye_feat, prec)
-    s, V = torch.linalg.eigh(post_prec_whitener @ gram @ post_prec_whitener.T)
-    s = s[-rank:].flip(0).clamp_(min=eps)
-    V = post_prec_whitener.T @ V[:, -rank:].flip(1)
+    prec_eigvals, prec_eigvecs = torch.linalg.eigh(prec.cpu())
+    prec_range = prec_eigvecs[:, prec_eigvals > prec_rtol * prec_eigvals[-1]]
+    prec_range = prec_range.to(prec.device)
+    whitened_range_basis = torch.linalg.qr(
+        torch.linalg.solve_triangular(post_prec_chol, prec_range, upper=False)
+    ).Q
+    range_whitener = torch.linalg.solve_triangular(
+        post_prec_chol.mT, whitened_range_basis, upper=True
+    ).mT
+    gram = torch.einsum(
+        "ij,ajbk,lk->aibl",
+        range_whitener,
+        gram.double().view(feat_rank, g, feat_rank, g),
+        range_whitener,
+    )
+    gram.diagonal(dim1=0, dim2=2).sub_(
+        (range_whitener @ prec @ range_whitener.T)[:, :, None]
+    )
+    s, V = torch.linalg.eigh(gram.flatten(0, 1).flatten(1, 2).float())
+    s = s[-rank:].flip(0).double().clamp_(min=eps)
+    V = V[:, -rank:].flip(1).double().view(feat_rank, -1, rank)
+    V = torch.einsum("ij,aik->ajk", range_whitener, V).reshape(feat_rank * g, rank)
     flip = V.gather(0, V.abs().argmax(dim=0, keepdim=True)).sign()
     W = V * (flip * s.sqrt() * wsum.double().sqrt())
     return W.T.reshape(rank, feat_rank, g).to(dtype)

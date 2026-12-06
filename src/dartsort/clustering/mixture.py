@@ -803,59 +803,34 @@ class SufficientStatistics:
         signal_rank: int,
         skip_noise: bool,
         device: torch.device,
-        count_dtype=torch.double,
     ) -> Self:
         hat_dim = signal_rank + 1
 
         if signal_rank:
-            Ulut = torch.zeros((n_lut, signal_rank, hat_dim), device=device)
+            Ulut = torch.zeros(
+                (n_lut, signal_rank, hat_dim), device=device, dtype=torch.double
+            )
         else:
             Ulut = None
         if skip_noise:
             noise_N = None
         else:
-            noise_N = torch.zeros((), device=device, dtype=count_dtype)
+            noise_N = torch.zeros((), device=device, dtype=torch.double)
         return cls(
             noise_N=noise_N,
-            resp_N=torch.zeros((n_units,), device=device, dtype=count_dtype),
-            N=torch.zeros((n_units,), device=device, dtype=count_dtype),
-            Nlut=torch.zeros((n_lut,), device=device, dtype=count_dtype),
-            R=torch.zeros((n_units, n_channels, hat_dim, feature_rank), device=device),
+            resp_N=torch.zeros((n_units,), device=device, dtype=torch.double),
+            N=torch.zeros((n_units,), device=device, dtype=torch.double),
+            Nlut=torch.zeros((n_lut,), device=device, dtype=torch.double),
+            R=torch.zeros(
+                (n_units, n_channels + 1, hat_dim, feature_rank), device=device
+            ),
             Ulut=Ulut,
         )
 
-    def reset_(
-        self, n_units: int, n_channels: int, signal_rank: int, feature_rank: int
-    ):
-        if self.noise_N is not None:
-            self.noise_N.zero_()
-        self.resp_N.zero_()
-        self.N.zero_()
-        self.Nlut.zero_()
-        self.R.zero_()
-        hat_dim = signal_rank + 1
-        assert self.R.numel() == n_units * n_channels * hat_dim * feature_rank
-        self.R.resize_(n_units, n_channels, hat_dim, feature_rank)
+    def sums_to_means_(self, eps: Tensor):
+        self.R = self.R[:, :-1].div_(self.N.clamp(min=eps)[:, None, None, None])
         if self.Ulut is not None:
-            self.Ulut.zero_()
-
-    def combine(self, other: "SufficientStatistics", eps: Tensor):
-        """Welford running means."""
-        self.resp_N += other.resp_N
-        self.N += other.N
-        w_N = other.N.div_(self.N.clamp(min=eps))
-        self.Nlut += other.Nlut
-
-        self.R += other.R.sub_(self.R).mul_(w_N[:, None, None, None])
-
-        if self.noise_N is not None:
-            assert other.noise_N is not None
-            self.noise_N += other.noise_N
-
-        if self.Ulut is not None:
-            assert other.Ulut is not None
-            w_Nlut = other.Nlut.div_(self.Nlut.clamp(min=eps))
-            self.Ulut += other.Ulut.sub_(self.Ulut).mul_(w_Nlut[:, None, None])
+            self.Ulut = self.Ulut.div_(self.Nlut.clamp(min=eps)[:, None, None]).float()
 
 
 @databag
@@ -2720,15 +2695,16 @@ class BaseMixtureModel(BModule):
     ) -> Scores:
         raise NotImplementedError
 
-    def estep_stats_batch(
+    def estep_stats_batch_(
         self,
+        stats,
         batch: SpikeDataBatch,
         scores: Scores,
         *,
         scands: "SparseCandidates | None" = None,
         local_luts: "BatchLocalLUTs | None" = None,
         allow_blanks: bool = False,
-    ) -> Any:
+    ):
         raise NotImplementedError
 
     def m_step(
@@ -2811,10 +2787,9 @@ class BaseMixtureModel(BModule):
             batch_scores = self.score_batch(
                 batch, n_candidates=data.n_candidates, allow_blanks=allow_blanks
             )
-            batch_stats = self.estep_stats_batch(
-                batch, batch_scores, allow_blanks=allow_blanks
+            self.estep_stats_batch_(
+                stats, batch, batch_scores, allow_blanks=allow_blanks
             )
-            stats.combine(batch_stats, eps=self.eps)
             _add_spike_elbos_(elbo_sum, batch_scores, batch.sample_weights)
             if batch.sample_weights is None:
                 elbo_weight += batch.whitenedx.shape[0]
@@ -3100,13 +3075,13 @@ class BaseMixtureModel(BModule):
                         batch.sample_weights,
                         block_ids=active_data.block_ids[batch.batch],
                     )
-                batch_stats = self.estep_stats_batch(
+                self.estep_stats_batch_(
+                    stats,
                     batch=batch,
                     scores=batch_scores,
                     scands=scands,
                     local_luts=local_luts,
                 )
-                stats.combine(batch_stats, eps=self.eps)
             if check_elbo:
                 block_elbo_sums.index_add_(0, unit_block_ids, self.unit_log_priors())
             self.m_step(stats, skip_proportions=True, active_units=active_units)
@@ -4653,6 +4628,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
         skip_proportions: bool = False,
         active_units: Tensor | None = None,
     ):
+        stats.sums_to_means_(self.eps)
         _finalize_e_stats(
             means=self.b.means,
             bases=self.b.bases,
@@ -4776,8 +4752,9 @@ class TruncatedMixtureModel(BaseMixtureModel):
             force_rank0=force_rank0,
         )
 
-    def estep_stats_batch(
+    def estep_stats_batch_(
         self,
+        stats: SufficientStatistics,
         batch: SpikeDataBatch,
         scores: Scores,
         *,
@@ -4806,20 +4783,15 @@ class TruncatedMixtureModel(BaseMixtureModel):
             mstep_weights = None
         else:
             panic(self.p.robust_strategy)
-        return _stat_pass_batch(
-            xt=batch.xt,
-            whitenedx=batch.whitenedx,
-            CmoCooinvx=batch.CmoCooinvx,
-            responsibilities=scores.responsibilities,
+        _stat_pass_batch_(
+            stats,
+            batch=batch,
+            scores=scores,
             mstep_weights=mstep_weights,
-            sample_weights=batch.sample_weights,
             scands=scands,
             local_luts=local_luts,
-            n_candidates=scores.candidates.shape[1],
-            n_units=self.n_units,
             neighb_cov=self.neighb_cov,
             lut_params=self.lut_params,
-            eps=self.eps,
         )
 
     def update_lut(
@@ -8384,7 +8356,8 @@ def mean_responsibilities_after_removal(
     if weights is not None:
         resp_mean /= weights.double().sum()
     resp_mean = resp_mean[:knoise]
-    _assert_propclose(resp_mean.sum(), resp_mean.new_ones(()))
+    if pnoid:
+        _assert_propclose(resp_mean.sum(), resp_mean.new_ones(()))
     return resp_mean
 
 
@@ -8852,22 +8825,17 @@ def _calc_loglik_ppca(
     return ll, weight
 
 
-def _stat_pass_batch(
+def _stat_pass_batch_(
+    stats: SufficientStatistics,
     *,
-    xt: Tensor,
-    whitenedx: Tensor,
-    CmoCooinvx: Tensor,
-    responsibilities: Tensor,
+    batch: SpikeDataBatch,
+    scores: Scores,
     mstep_weights: Tensor | None,
-    sample_weights: Tensor | None,
     scands: SparseCandidates,
     local_luts: BatchLocalLUTs,
-    n_candidates: int,
-    n_units: int,
     neighb_cov: NeighborhoodCovariance,
     lut_params: LUTParams,
-    eps: Tensor,
-) -> SufficientStatistics:
+):
     """
     Parameters
     ----------
@@ -8876,151 +8844,100 @@ def _stat_pass_batch(
         candidates must appear too. If candidates don't appear, it's not present.
     candidates: None or (n, C)
     """
+    assert batch.xt is not None
+    assert batch.CmoCooinvx is not None
+    responsibilities = scores.responsibilities
+    assert responsibilities is not None
     n = responsibilities.shape[0]
+    n_candidates = scores.candidates.shape[1]
     if mstep_weights is not None:
         assert mstep_weights.shape == (n, n_candidates)
-    if sample_weights is not None:
-        assert sample_weights.shape == (n,)
-        responsibilities = responsibilities * sample_weights[:, None]
+    if batch.sample_weights is not None:
+        assert batch.sample_weights.shape == (n,)
+        responsibilities = responsibilities * batch.sample_weights[:, None]
     if mstep_weights is None:
         weightsflat = None
     else:
         weightsflat = mstep_weights[scands.spike_ixs, scands.candidate_ixs]
-    noise_N, resp_N, N, Nlut, Qnflat, Qnflatlut = _count_batch(
+    Qflat, QWflat = _add_counts_(
+        stats,
         responsibilities=responsibilities,
         weightsflat=weightsflat,
+        scands=scands,
         n_candidates=n_candidates,
-        spike_ixs=scands.spike_ixs,
-        candidate_ixs=scands.candidate_ixs,
-        unit_ixs=scands.unit_ixs,
-        lut_ixs=scands.lut_ixs,
-        n_units=n_units,
-        n_lut=lut_params.n_lut,
-        eps=eps,
     )
     if lut_params.signal_rank:
         assert lut_params.TWoCooinvsqrt is not None
         assert lut_params.TWoCooinvmuo is not None
         assert lut_params.Tpad is not None
-        Ulut, coefficients = _stat_pass_batch_ppca(
-            whitenedx=whitenedx,
-            spike_ixs=scands.spike_ixs,
-            lut_ixs=scands.lut_ixs,
-            weightsflat=weightsflat,
-            Qnflat=Qnflat,
-            Qnflatlut=Qnflatlut,
-            lut_params_TWoCooinvsqrt=lut_params.TWoCooinvsqrt,
-            lut_params_TWoCooinvmuo=lut_params.TWoCooinvmuo,
-            lut_params_Tpad=lut_params.Tpad,
+        assert stats.Ulut is not None
+        whitenedxsp = batch.whitenedx[scands.spike_ixs]
+        TWoCooinvsqrt = lut_params.b.TWoCooinvsqrt[scands.lut_ixs]
+        TWoCooinvmuo = lut_params.b.TWoCooinvmuo[scands.lut_ixs]
+
+        # construct U-related stuff
+        ubar = TWoCooinvmuo[:, :, None].baddbmm(
+            TWoCooinvsqrt, whitenedxsp[:, :, None], beta=-1.0
         )
+        ubar = ubar[:, :, 0]
+        hatubar = F.pad(ubar, (0, 1), value=1.0)
+        hatU = lut_params.b.Tpad[scands.lut_ixs]
+
+        # not saving the bottom row, Tpad should just be 0padded on inner dim
+        # weights multiply E[u]E[hatu]' but not the posterior covariance T
+        if weightsflat is None:
+            hatU.addcmul_(ubar[:, :, None], hatubar[:, None, :])
+        else:
+            wubar = ubar * weightsflat[:, None]
+            hatU.addcmul_(wubar[:, :, None], hatubar[:, None, :])
+
+        # U sufficient stat (LUT binned)
+        hatU *= Qflat[:, None, None]
+        stats.Ulut.index_add_(0, scands.lut_ixs, hatU.double())
+
+        # construct R-related stuff
+        # NB we're saving flops here by skipping the second term and coming
+        # back to it later -- it doesn't depend on data so can be had for cheap
+        # we also save work by multiplying hatubar by the weights
+        coefficients = hatubar.mul_(QWflat[:, None])
     else:
-        Ulut = None
-        coefficients = Qnflat[:, None]
-    R = _accumulate_R(
-        xt=xt,
-        CmoCooinvx=CmoCooinvx,
+        coefficients = QWflat[:, None]
+    _accumulate_R_(
+        stats.R,
+        xt=batch.xt,
+        CmoCooinvx=batch.CmoCooinvx,
         coefficients=coefficients,
         spike_ixs=scands.spike_ixs,
         batch_local_lut_ixs=local_luts.batch_local_lut_ixs,
         batch_local_lut_unit_ids=local_luts.unit_ids,
         batch_local_lut_neighb_ids=local_luts.neighb_ids,
-        neighb_cov_obs_ix=neighb_cov.obs_ix,
-        neighb_cov_miss_near_ix=neighb_cov.miss_near_ix,
-        n_units=n_units,
-        n_channels=neighb_cov.n_channels,
-    )
-    return SufficientStatistics(
-        noise_N=noise_N, resp_N=resp_N, N=N, Nlut=Nlut, Ulut=Ulut, R=R
+        neighb_cov_obs_ix=neighb_cov.b.obs_ix,
+        neighb_cov_miss_near_ix=neighb_cov.b.miss_near_ix,
     )
 
 
-@torch_compiler(fullgraph=False)
-def _count_batch(
+def _add_counts_(
+    stats: "SufficientStatistics | ForwardSufficientStatistics",
     *,
     responsibilities: Tensor,
     weightsflat: Tensor | None,
+    scands: SparseCandidates,
     n_candidates: int,
-    spike_ixs: Tensor,
-    candidate_ixs: Tensor,
-    unit_ixs: Tensor,
-    lut_ixs: Tensor,
-    n_units: int,
-    n_lut: int,
-    eps: Tensor,
-) -> tuple[Tensor | None, Tensor, Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor]:
     have_noise = responsibilities.shape[1] == n_candidates + 1
-    if have_noise:
-        noise_N = responsibilities[:, -1].sum()
-    else:
-        noise_N = None
+    assert have_noise == (stats.noise_N is not None)
+    if stats.noise_N is not None:
+        stats.noise_N += responsibilities[:, -1].sum()
 
-    Qflat = responsibilities[spike_ixs, candidate_ixs]
-    resp_N = Qflat.new_zeros(n_units)
-    resp_N.scatter_add_(dim=0, index=unit_ixs, src=Qflat)
+    Qflat = responsibilities[scands.spike_ixs, scands.candidate_ixs]
     if weightsflat is None:
         QWflat = Qflat
     else:
         QWflat = Qflat * weightsflat
-
-    N = Qflat.new_zeros(n_units)
-    Nlut = Qflat.new_zeros(n_lut)
-    N.scatter_add_(dim=0, index=unit_ixs, src=QWflat)
-    Nlut.scatter_add_(dim=0, index=lut_ixs, src=QWflat)
-
-    Qnflat = N[unit_ixs].clamp_(min=eps)
-    Qnflat = torch.div(QWflat, Qnflat, out=Qnflat)
-
-    Qnflatlut = Nlut[lut_ixs].clamp_(min=eps)
-    Qnflatlut = torch.div(Qflat, Qnflatlut, out=Qnflatlut)
-
-    return noise_N, resp_N, N, Nlut, Qnflat, Qnflatlut
-
-
-@torch_compiler(fullgraph=False)
-def _stat_pass_batch_ppca(
-    *,
-    whitenedx: Tensor,
-    spike_ixs: Tensor,
-    lut_ixs: Tensor,
-    weightsflat: Tensor | None,
-    Qnflat: Tensor,
-    Qnflatlut: Tensor,
-    lut_params_TWoCooinvsqrt: Tensor,
-    lut_params_TWoCooinvmuo: Tensor,
-    lut_params_Tpad: Tensor,
-) -> tuple[Tensor, Tensor]:
-    Ulut = torch.zeros_like(lut_params_Tpad)
-    whitenedxsp = whitenedx[spike_ixs]
-    TWoCooinvsqrt = lut_params_TWoCooinvsqrt[lut_ixs]
-    TWoCooinvmuo = lut_params_TWoCooinvmuo[lut_ixs]
-
-    # construct U-related stuff
-    ubar = TWoCooinvmuo[:, :, None].baddbmm(
-        TWoCooinvsqrt, whitenedxsp[:, :, None], beta=-1.0
-    )
-    ubar = ubar[:, :, 0]
-    hatubar = F.pad(ubar, (0, 1), value=1.0)
-    hatU = lut_params_Tpad[lut_ixs]
-
-    # not saving the bottom row, Tpad should just be 0padded on inner dim
-    # weights multiply E[u]E[hatu]' but not the posterior covariance T
-    if weightsflat is None:
-        hatU.addcmul_(ubar[:, :, None], hatubar[:, None, :])
-    else:
-        wubar = ubar * weightsflat[:, None]
-        hatU.addcmul_(wubar[:, :, None], hatubar[:, None, :])
-
-    # U sufficient stat (LUT binned)
-    hatU *= Qnflatlut[:, None, None]
-    ix = lut_ixs[:, None, None].broadcast_to(hatU.shape)
-    Ulut.scatter_add_(dim=0, index=ix, src=hatU)
-
-    # construct R-related stuff
-    # NB we're saving flops here by skipping the second term and coming
-    # back to it later -- it doesn't depend on data so can be had for cheap
-    # we also save work by multiplying hatubar by the weights
-    hatubar.mul_(Qnflat[:, None])
-    return Ulut, hatubar
+    stats.resp_N.index_add_(0, scands.unit_ixs, Qflat.double())
+    stats.N.index_add_(0, scands.unit_ixs, QWflat.double())
+    stats.Nlut.index_add_(0, scands.lut_ixs, QWflat.double())
+    return Qflat, QWflat
 
 
 @torch_compiler(fullgraph=False)
@@ -9034,8 +8951,8 @@ def _add_lut_blocks_(R: Tensor, S: Tensor, x: Tensor, R_ixs: Tensor) -> None:
     R.index_add_(0, R_ixs.view(-1), A)
 
 
-@torch_compiler(fullgraph=False)
-def _accumulate_R(  # noqa: N802
+def _accumulate_R_(  # noqa: N802
+    R: Tensor,
     *,
     xt: Tensor,
     CmoCooinvx: Tensor,
@@ -9046,13 +8963,10 @@ def _accumulate_R(  # noqa: N802
     batch_local_lut_neighb_ids: Tensor,
     neighb_cov_obs_ix: Tensor,
     neighb_cov_miss_near_ix: Tensor,
-    n_units: int,
-    n_channels: int,
-) -> Tensor:
+):
     n = xt.shape[0]
     n_luts = batch_local_lut_unit_ids.shape[0]
     hat_dim = coefficients.shape[1]
-    feat_rank = xt.shape[2]
     hat_ix = torch.arange(hat_dim, device=xt.device)
     S = xt.new_zeros((n_luts, hat_dim, n))
     S.index_put_(
@@ -9061,14 +8975,11 @@ def _accumulate_R(  # noqa: N802
     )
     S = S.view(n_luts * hat_dim, n)
 
-    R = xt.new_zeros((n_units * (n_channels + 1), hat_dim, feat_rank))
-    unit_offsets = (n_channels + 1) * batch_local_lut_unit_ids[:, None]
+    unit_offsets = R.shape[1] * batch_local_lut_unit_ids[:, None]
     obs_ix = neighb_cov_obs_ix[batch_local_lut_neighb_ids]
     miss_near_ix = neighb_cov_miss_near_ix[batch_local_lut_neighb_ids]
-    _add_lut_blocks_(R, S, xt, unit_offsets + obs_ix)
-    _add_lut_blocks_(R, S, CmoCooinvx, unit_offsets + miss_near_ix)
-    R = R.view(n_units, n_channels + 1, hat_dim, feat_rank)
-    return R[:, :n_channels]
+    _add_lut_blocks_(R.flatten(0, 1), S, xt, unit_offsets + obs_ix)
+    _add_lut_blocks_(R.flatten(0, 1), S, CmoCooinvx, unit_offsets + miss_near_ix)
 
 
 def _add_spike_elbos_(

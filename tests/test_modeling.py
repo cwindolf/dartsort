@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from dartsort.clustering import mixture
+from dartsort.clustering import forward_mixture, mixture
 from dartsort.util.internal_config import (
     ClusteringFeaturesConfig,
     ComputationConfig,
@@ -18,6 +18,7 @@ from dartsort.util.internal_config import (
 from dartsort.util.job_util import ensure_computation_config
 from dartsort.util.logging_util import get_logger
 from dartsort.util.motion import MotionInfo
+from dartsort.util.py_util import panic
 from dartsort.util.spiketorch import get_relative_index, sort_to_csr, spawn_torch_rg
 from dartsort.util.testing_util import mixture_testing_util
 
@@ -78,17 +79,30 @@ def low_k_simulations():
     }
 
 
-def _tmm_from_simulation(sim, ref_cfg, rg):
-    tmm, train_data, val_data, full_data, *_ = mixture.instantiate_and_bootstrap_tmm(
-        sorting=sim["init_sorting"],
-        motion=MotionInfo.from_motion_est(geom=sim["prgeom"][:-1]),
-        clustering_features_cfg=ClusteringFeaturesConfig(feature_rank=TEST_RANK),
-        stable_features=sim["data"],
-        refinement_cfg=ref_cfg,
-        seed=rg,
-        noise=sim["noise"],
-    )
-    return tmm, train_data, val_data, full_data
+def _gmm_from_simulation(sim, ref_cfg, rg):
+    if ref_cfg.refinement_strategy == "tmm":
+        gmm, train_data, val_data, full_data, *_ = mixture.instantiate_and_bootstrap_tmm(
+            sorting=sim["init_sorting"],
+            motion=MotionInfo.from_motion_est(geom=sim["prgeom"][:-1]),
+            clustering_features_cfg=ClusteringFeaturesConfig(feature_rank=TEST_RANK),
+            stable_features=sim["data"],
+            refinement_cfg=ref_cfg,
+            seed=rg,
+            noise=sim["noise"],
+        )
+    elif ref_cfg.refinement_strategy == "forward":
+        gmm, train_data, val_data, full_data, *_ = (
+            forward_mixture.instantiate_and_bootstrap_forward_mixture(
+                sorting=sim["sorting"],
+                motion=sim["motion"],
+                clustering_features_cfg=ClusteringFeaturesConfig(),
+                refinement_cfg=ref_cfg,
+                seed=rg,
+            )
+        )
+    else:
+        panic(ref_cfg.refinement_strategy)
+    return gmm, train_data, val_data, full_data
 
 
 @pytest.mark.parametrize("t_mu", ["smooth"])
@@ -148,7 +162,7 @@ def test_truncated_mixture(
         huber_noise=huber_noise,
         split_kmeanspp_metric=split_kmeanspp_metric,
     )
-    tmm, train_data, val_data, full_data = _tmm_from_simulation(sim, ref_cfg, rg)
+    tmm, train_data, val_data, full_data = _gmm_from_simulation(sim, ref_cfg, rg)
     huber_noise_unit = robust_strategy == "huber" and huber_noise
     assert (tmm.neighb_cov.huber_k is not None) == huber_noise_unit
 
@@ -399,7 +413,7 @@ def test_truncated_mixture_low_k(low_k_simulations, K):
         em_converged_atol=1e-4,
         initialize_at_rank_0=False,
     )
-    tmm, train_data, val_data, full_data = _tmm_from_simulation(sim, ref_cfg, rg)
+    tmm, train_data, val_data, full_data = _gmm_from_simulation(sim, ref_cfg, rg)
     assert full_data is not None
 
     # em, split, merge
@@ -464,38 +478,53 @@ def test_truncated_mixture_low_k(low_k_simulations, K):
 
 
 @pytest.mark.parametrize("signal_rank", [0, 2])
-@pytest.mark.parametrize("robust_strategy", ["none", "huber"])
+@pytest.mark.parametrize(
+    "refinement_strategy,robust_strategy,prior_pseudocount",
+    [
+        ("tmm", "none", 0.0),
+        ("tmm", "none", 10.0),
+        ("tmm", "huber", 0.0),
+        ("tmm", "huber", 10.0),
+        ("forward", "none", 0.0),
+    ],
+)
 @pytest.mark.parametrize("fix_responsibilities", [True, False])
-@pytest.mark.parametrize("prior_pseudocount", [0.0, 10.0])
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("converge", [False, True])
 def test_stacked_block_fit(
     moppca_simulations,
+    mini_simulations,
     signal_rank,
+    refinement_strategy,
     robust_strategy,
-    fix_responsibilities,
     prior_pseudocount,
+    fix_responsibilities,
     weighted,
     converge,
 ):
     mixture.pnoid = True
-    sim = moppca_simulations[("smooth", "eye", "smooth", "random", 0.0)]
     ref_cfg = RefinementConfig(
-        refinement_strategy="tmm",
+        refinement_strategy=refinement_strategy,
         signal_rank=signal_rank,
-        n_candidates=sim["K"],
         initialize_at_rank_0=False,
         robust_strategy=robust_strategy,
         prior_pseudocount=prior_pseudocount,
     )
-    tmm, train_data, *_ = _tmm_from_simulation(sim, ref_cfg, np.random.default_rng(0))
+    if refinement_strategy == "tmm":
+        sim = moppca_simulations[("smooth", "eye", "smooth", "random", 0.0)]
+        ref_cfg = replace(ref_cfg, n_candidates=sim["K"])
+    elif refinement_strategy == "forward":
+        sim = mini_simulations["drifty_szmini"]
+    else:
+        panic(refinement_strategy)
+    gmm, train_data, *_ = _gmm_from_simulation(sim, ref_cfg, np.random.default_rng(0))
     assert train_data.candidates is not None
     labels = train_data.candidates[:, 0]
 
     if converge:
-        p = replace(tmm.p, em_iters=50, elbo_atol=5e-3)
+        p = replace(gmm.p, em_iters=50, elbo_atol=5e-3)
     else:
-        p = replace(tmm.p, em_iters=8, elbo_atol=-math.inf)
+        p = replace(gmm.p, em_iters=8, elbo_atol=-math.inf)
     groups = [torch.tensor([0, 1]), torch.tensor([2, 3]), torch.tensor([4])]
     max_block_units = max(g.numel() for g in groups)
     block_ixs = []
@@ -508,14 +537,14 @@ def test_stacked_block_fit(
         block_ixs.append(ixs)
         block_resps.append(resp)
     total_lps = torch.stack(
-        [tmm.b.log_proportions[g].logsumexp(dim=0) for g in groups]
+        [gmm.b.log_proportions[g].logsumexp(dim=0) for g in groups]
     )
 
-    assert tmm.signal_rank == signal_rank
-    tmm.p = p
+    assert gmm.signal_rank == signal_rank
+    gmm.p = p
 
     def fit(blocks, responsibilities, total_log_proportions):
-        return tmm.fit_dense_blocks(
+        return gmm.fit_dense_blocks(
             data=blocks,
             responsibilities=responsibilities,
             total_log_proportions=total_log_proportions,
@@ -601,7 +630,10 @@ def _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen):
     coefficients = torch.rand(
         (scands.spike_ixs.shape[0], hat_dim), device=batch.xt.device, generator=gen
     )
-    R = mixture._accumulate_R(
+    nc, frank = neighb_cov.n_channels, neighb_cov.feat_rank
+    R = batch.xt.new_zeros((tmm.n_units, nc + 1, hat_dim, frank))
+    mixture._accumulate_R_(
+        R,
         xt=batch.xt,
         CmoCooinvx=batch.CmoCooinvx,
         coefficients=coefficients,
@@ -611,10 +643,8 @@ def _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen):
         batch_local_lut_neighb_ids=local_luts.neighb_ids,
         neighb_cov_obs_ix=neighb_cov.obs_ix,
         neighb_cov_miss_near_ix=neighb_cov.miss_near_ix,
-        n_units=tmm.n_units,
-        n_channels=neighb_cov.n_channels,
     )
-    nc, frank = neighb_cov.n_channels, neighb_cov.feat_rank
+    R = R[:, :nc]
     R_ref = batch.xt.new_zeros((tmm.n_units * (nc + 1), hat_dim, frank))
     for x, chan_ix in (
         (batch.xt, neighb_cov.obs_ix),
@@ -628,36 +658,98 @@ def _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen):
     torch.testing.assert_close(R, R_ref, rtol=1e-4, atol=1e-5 * scale)
 
 
+def _check_accumulate_forward_R(gmm, batch, scands, local_luts, hat_dim, gen):
+    lix = local_luts.batch_local_lut_ixs
+    assert torch.equal(local_luts.unit_ids[lix], scands.unit_ixs)
+    assert torch.equal(local_luts.neighb_ids[lix], scands.neighb_ixs)
+    neighb_kernel = gmm.neighb_kernel
+    n_srgeom = neighb_kernel.b.srgeom.shape[0]
+    swkrigweights = neighb_kernel.b.swkrigweights
+    trunc_neighbs = neighb_kernel.b.srgeom_trunc_neighbs
+    probe_neighb_ids = gmm.drift_neighbs.b.probe_neighb_ids
+    phase_bin, phase_bin_offset = neighb_kernel.drift_phase_bins(batch.drift_phases)
+    q = phase_bin[scands.spike_ixs]
+    t = phase_bin_offset[scands.spike_ixs]
+    coefficients = torch.rand(
+        (scands.spike_ixs.shape[0], hat_dim),
+        device=batch.whitenedx.device,
+        generator=gen,
+    )
+    max_probe_nc = swkrigweights.shape[2]
+    frank = batch.whitenedx.shape[1] // max_probe_nc
+    R = batch.whitenedx.new_zeros((gmm.n_units, n_srgeom + 1, hat_dim, frank))
+    forward_mixture._accumulate_forward_R_(
+        R,
+        whitenedx=batch.whitenedx,
+        coefficients=coefficients,
+        spike_ixs=scands.spike_ixs,
+        phase_bin=q,
+        phase_bin_offset=t,
+        batch_local_lut_ixs=lix,
+        batch_local_lut_unit_ids=local_luts.unit_ids,
+        batch_local_swkrigweights=swkrigweights[probe_neighb_ids[local_luts.neighb_ids]],
+        batch_local_srgeom_trunc_neighbs=trunc_neighbs[local_luts.neighb_ids],
+    )
+    R = R[:, :n_srgeom]
+    p = probe_neighb_ids[scands.neighb_ixs]
+    kriging = swkrigweights[p, q] * (1.0 - t)[:, None, None]
+    kriging += swkrigweights[p, q + 1] * t[:, None, None]
+    x = batch.whitenedx[scands.spike_ixs].view(-1, frank, max_probe_nc)
+    products = coefficients[:, :, None, None] * (x @ kriging)[:, None]
+    R_ixs = (n_srgeom + 1) * scands.unit_ixs[:, None] + trunc_neighbs[scands.neighb_ixs]
+    R_ref = batch.whitenedx.new_zeros((gmm.n_units * (n_srgeom + 1), hat_dim, frank))
+    R_ref.index_add_(
+        0, R_ixs.view(-1), products.permute(0, 3, 1, 2).reshape(-1, hat_dim, frank)
+    )
+    R_ref = R_ref.view(gmm.n_units, n_srgeom + 1, hat_dim, frank)[:, :n_srgeom]
+    scale = R_ref.abs().max()
+    torch.testing.assert_close(R, R_ref, rtol=1e-4, atol=1e-5 * scale)
+
+
+@pytest.mark.parametrize("refinement_strategy", ["tmm", "forward"])
 @pytest.mark.parametrize("hat_dim", [1, 3])
-def test_accumulate_R(moppca_simulations, hat_dim):
+def test_accumulate_R(moppca_simulations, mini_simulations, refinement_strategy, hat_dim):
     mixture.pnoid = True
-    sim = moppca_simulations[("smooth", "eye", "smooth", "random", 0.0)]
     ref_cfg = RefinementConfig(
-        refinement_strategy="tmm",
+        refinement_strategy=refinement_strategy,
         signal_rank=2,
-        n_candidates=sim["K"],
         initialize_at_rank_0=False,
     )
-    tmm, train_data, *_ = _tmm_from_simulation(sim, ref_cfg, np.random.default_rng(0))
-    device = tmm.b.means.device
+    if refinement_strategy == "tmm":
+        sim = moppca_simulations[("smooth", "eye", "smooth", "random", 0.0)]
+        ref_cfg = replace(ref_cfg, n_candidates=sim["K"])
+        check = _check_accumulate_R
+    elif refinement_strategy == "forward":
+        sim = mini_simulations["drifty_szmini"]
+        check = _check_accumulate_forward_R
+    else:
+        panic(refinement_strategy)
+    gmm, train_data, *_ = _gmm_from_simulation(sim, ref_cfg, np.random.default_rng(0))
+    device = gmm.b.means.device
     gen = torch.Generator(device=device).manual_seed(0)
 
     # main e-step batches: lut entries of the scored candidates
     for batch in train_data.batches():
-        scores = tmm.score_batch(batch, n_candidates=train_data.n_candidates)
+        scores = gmm.score_batch(batch, n_candidates=train_data.n_candidates)
+        if refinement_strategy == "tmm":
+            sparse_neighb_ids, sparse_lut = batch.stable_neighb_ids, gmm.lut
+        elif refinement_strategy == "forward":
+            sparse_neighb_ids, sparse_lut = batch.drift_neighb_ids, gmm.unit_drift_lut
+        else:
+            panic(refinement_strategy)
         [(scands, local_luts)] = mixture._sparse_candidate_batches(
             scores.candidates,
-            batch.stable_neighb_ids,
-            tmm.lut,
+            sparse_neighb_ids,
+            sparse_lut,
             batch_size=scores.candidates.shape[0],
         )
-        _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen)
+        check(gmm, batch, scands, local_luts, hat_dim, gen)
 
     dense = train_data.dense_slice(torch.arange(train_data.N, device=device))
     dense = replace(dense, batch_size=256)
-    data = mixture.ComponentBlockData.single(dense, tmm.unit_ids)
-    for batch, scands, local_luts in tmm._block_batches(data):
-        _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen)
+    data = mixture.ComponentBlockData.single(dense, gmm.unit_ids)
+    for batch, scands, local_luts in gmm._block_batches(data):
+        check(gmm, batch, scands, local_luts, hat_dim, gen)
 
 
 @pytest.mark.parametrize("n_chans", [1, 2])
