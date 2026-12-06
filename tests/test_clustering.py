@@ -164,6 +164,7 @@ def test_refinement(simulations, sim_name, cluskw, refkw):
             motion=motion,
             clustering_features_cfg=ClusteringFeaturesConfig(),
             computation_cfg=None,
+            interpolate=clusterer.needs_interpolated_features(),
         )
     else:
         stable_features = None
@@ -178,6 +179,33 @@ def test_refinement(simulations, sim_name, cluskw, refkw):
     assert res.labels is not None
     assert res.labels.shape == sorting.labels.shape
     assert np.unique(res.labels).size > 1
+
+
+def test_interpolated_on_request(simulations):
+    sim = simulations["drifty_szmini"]
+    stored = StableWaveformFeatures.from_config(
+        sorting=sim["sorting"],
+        motion=sim["motion"],
+        clustering_features_cfg=ClusteringFeaturesConfig(),
+        computation_cfg=None,
+        interpolate=True,
+    )
+    on_request = StableWaveformFeatures.from_config(
+        sorting=sim["sorting"],
+        motion=sim["motion"],
+        clustering_features_cfg=ClusteringFeaturesConfig(),
+        computation_cfg=None,
+        interpolate=False,
+    )
+    assert on_request.interp_features is None
+    n = len(sim["sorting"])
+    ixs = np.sort(np.random.default_rng(0).choice(n, size=min(n, 1000), replace=False))
+    np.testing.assert_allclose(
+        stored.interpolated_features(ixs).numpy(),
+        on_request.interpolated_features(ixs).numpy(),
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 def _nice_unique(x):

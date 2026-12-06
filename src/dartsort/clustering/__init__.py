@@ -1,5 +1,6 @@
 from .agglomerate import deduplicate_spikes
 from .clustering import (
+    ForwardRefinement,
     TMMRefinement,
     clustering_strategies,
     get_clusterer,

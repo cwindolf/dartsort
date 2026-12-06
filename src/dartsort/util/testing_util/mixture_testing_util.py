@@ -68,7 +68,7 @@ def simulate_moppca(
         domain = np.linspace(0, 2 * np.pi, endpoint=False, num=nc)
         mu = snr * amp * np.sin(phase + freq * domain)
     else:
-        assert False
+        assert False  # noqa: B011
     if clus_mask is not None:
         mu = mu * clus_mask[:, None]
 
@@ -84,7 +84,7 @@ def simulate_moppca(
             spatial_cov=torch.asarray(_s @ _s.T / (40 * nc), dtype=torch.float, device=device),
         )
     else:
-        assert False
+        assert False  # noqa: B011
     cov = torch.kron(noise.b.temporal_cov, noise.b.spatial_cov)
     assert cov.shape == (D, D)
 
@@ -104,7 +104,7 @@ def simulate_moppca(
     elif t_w == "zero":
         W = np.zeros((K, rank, nc, M))
     else:
-        assert False
+        assert False  # noqa: B011
     if clus_mask is not None:
         W = W * clus_mask[:, None, :, None]
 
@@ -164,7 +164,7 @@ def simulate_moppca(
         assert clus_neighbs is not None
         channels = clus_neighbs[labels]
     else:
-        assert False
+        assert False  # noqa: B011
     channels = torch.asarray(channels, dtype=torch.long)
 
     if t_missing:
@@ -200,9 +200,13 @@ def simulate_moppca(
 
     data = StableWaveformFeatures(
         channels=channels,
-        features=x,
+        interp_features=x,
         neighborhoods=neighbs,
         erp=None,  # type: ignore
+        main_channels=np.zeros(N, dtype=np.int64),
+        probe_disp=np.zeros(N),
+        n_pitches_shift=np.zeros(N, dtype=np.int64),
+        tpca_waveforms=None,
     )
 
     x = x.to(device)

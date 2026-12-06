@@ -9,7 +9,10 @@ from .fixed_prop import FixedProperty
 from .interp import WaveformInterpolator
 from .localize import Localization, PointSourceLocalization
 from .matching_denoiser import DebugMatchingPursuitDenoiser
-from .mixture_classifier import TruncatedMixtureModelTransformer
+from .mixture_classifier import (
+    ForwardMixtureModelTransformer,
+    TruncatedMixtureModelTransformer,
+)
 from .pipeline import WaveformPipeline
 from .single_channel_denoiser import (
     SingleChannelDenoiser,
@@ -37,6 +40,7 @@ all_transformers: list[type[BaseWaveformModule]] = [
     DenoisingScorer,
     EnforceDecrease,
     FixedProperty,
+    ForwardMixtureModelTransformer,
     FullProbeTemporalPCAEmbedder,
     Localization,
     MaxAmplitude,

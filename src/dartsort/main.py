@@ -946,6 +946,7 @@ def cluster(
             motion=motion,
             clustering_features_cfg=clustering_features_cfg,
             computation_cfg=computation_cfg,
+            interpolate=clusterer.needs_interpolated_features(),
         )
     else:
         stable_features = None

@@ -16,7 +16,7 @@ from ..util.internal_config import (
     WaveformKind,
 )
 from ..util.logging_util import get_logger
-from ..util.py_util import ensure_path
+from ..util.py_util import ensure_path, panic
 from ..util.waveform_util import assert_all_finite_in_probe
 from .transform_base import BaseWaveformFeaturizer, BaseWaveformModule
 
@@ -648,9 +648,16 @@ def featurization_config_to_class_names_and_kwargs(
         class_names_and_kwargs.extend(_add_localization_and_ampvec(featurization_cfg))
 
     if fc.use_gmm_classifier:
+        assert fc.gmm_refinement_cfg is not None
+        if fc.gmm_refinement_cfg.refinement_strategy == "forward":
+            classifier_class_name = "ForwardMixtureModelTransformer"
+        elif fc.gmm_refinement_cfg.refinement_strategy == "tmm":
+            classifier_class_name = "TruncatedMixtureModelTransformer"
+        else:
+            panic(fc.gmm_refinement_cfg.refinement_strategy)
         class_names_and_kwargs.append(
             (
-                "TruncatedMixtureModelTransformer",
+                classifier_class_name,
                 {
                     "clustering_cfg": fc.pre_gmm_clustering_cfg,
                     "clustering_features_cfg": fc.gmm_clustering_features_cfg,
