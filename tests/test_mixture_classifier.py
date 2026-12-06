@@ -18,8 +18,9 @@ from dartsort.transform.mixture_classifier import TruncatedMixtureModelTransform
 from dartsort.util.data_util import get_featurization_pipeline
 
 
+@pytest.mark.parametrize("refinement_strategy", ["tmm", "forward"])
 @pytest.mark.parametrize("drift", ["n", "y"])
-def test_mixture_classifier(tmp_path, simulations, drift):
+def test_mixture_classifier(tmp_path, simulations, drift, refinement_strategy):
     # basis non explosion test, running gt template matching on mini sim
     sim = simulations[f"drift{drift}_szmini"]
     templates = sim["templates"]
@@ -43,7 +44,9 @@ def test_mixture_classifier(tmp_path, simulations, drift):
                 use_gmm_classifier=True,
                 pre_gmm_refinement_cfgs=[],
                 gmm_clustering_features_cfg=ClusteringFeaturesConfig(),
-                gmm_refinement_cfg=RefinementConfig(mixture_steps=()),
+                gmm_refinement_cfg=RefinementConfig(
+                    mixture_steps=(), refinement_strategy=refinement_strategy
+                ),
             ),
             save_fit_data=True,
         )

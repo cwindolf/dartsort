@@ -55,27 +55,30 @@ refinement_kwargs = [
     dict(refinement_strategy=k) for k in refinement_strategies if k != "agglomerate"
 ]
 refinement_kwargs = [
-    dict(refinement_strategy="tmm", signal_rank=0),
     dict(refinement_strategy="tmm", robust_strategy="huber"),
-    dict(refinement_strategy="tmm", fix_responsibilities_in_split=False),
-    dict(
-        refinement_strategy="tmm",
-        hold_out_criterion=False,
-        mixture_steps=("split", "merge"),
-    ),
+    *[
+        rk | dict(refinement_strategy=strategy)
+        for strategy in ("tmm", "forward")
+        for rk in (
+            dict(signal_rank=0),
+            dict(fix_responsibilities_in_split=False),
+            dict(hold_out_criterion=False, mixture_steps=("split", "merge")),
+        )
+    ],
     *refinement_kwargs,
 ]
 refinement_kwargs = [refkw | rk for rk in refinement_kwargs]
 
-# refinement runs on the sorting's own labels, except in the last case, which
-# throws them away first so that the tmm has to initialize itself with kmeans++
+# refinement runs on the sorting's own labels, except in the last cases, which
+# throws them away first so that the gmm has to initialize itself with kmeans++
 refinement_cases = [(None, rk) for rk in refinement_kwargs]
-refinement_cases.append(
-    (
-        clukw | dict(cluster_strategy="remove_labels"),
-        refkw | dict(refinement_strategy="tmm"),
+for strategy in ("tmm", "forward"):
+    refinement_cases.append(
+        (
+            clukw | dict(cluster_strategy="remove_labels"),
+            refkw | dict(refinement_strategy=strategy),
+        )
     )
-)
 
 # only some methods are good enough to actually test the outcome
 eval_clustering_kwargs = [
@@ -86,7 +89,8 @@ eval_initial_refinement_kwargs = [
     dict(refinement_strategy="pcmerge", pc_merge_threshold=0.025),
 ]
 eval_refinement_kwargs = [
-    dict(refinement_strategy="tmm", demolish_during_selection=False),
+    dict(refinement_strategy=strategy, demolish_during_selection=False)
+    for strategy in ("tmm", "forward")
 ]
 eval_post_refinement_kwargs = [
     pytest.param(
