@@ -15,13 +15,14 @@ import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from spikeinterface.core import BaseRecording
 
+from ..clustering.mixture import TruncatedMixtureModel
 from ..util.data_util import DARTsortSorting
 from ..util.drift_util import get_stable_channels
 from ..util.internal_config import (
@@ -39,11 +40,13 @@ from ..util.torch_util import cleanup_and_log_gpu_usage, torch_compile
 from .transform_base import BaseWaveformFeaturizer
 
 if TYPE_CHECKING:
-    from ..clustering.mixture import MixtureModelAndDatasets, TruncatedMixtureModel
+    from ..clustering.clustering_features import StableWaveformFeatures
+    from ..clustering.forward_mixture import ShiftNeighborhoods
+    from ..clustering.mixture import MixtureModelAndDatasets
     from .pipeline import WaveformPipeline
 
 
-class TruncatedMixtureModelTransformer(BaseWaveformFeaturizer):
+class BaseMixtureModelTransformer(BaseWaveformFeaturizer):
     """Gaussian mixture clustering and classification as a featurization node."""
 
     is_multi = True
@@ -127,11 +130,78 @@ class TruncatedMixtureModelTransformer(BaseWaveformFeaturizer):
         es["feature_rank"] = self.feature_rank
         return es
 
-    def needs_fit(self):
-        return not hasattr(self, "tmm")
-
     def attach_motion(self, motion: MotionInfo):
         self.motion = motion
+
+    def _fit_mixture(
+        self,
+        *,
+        hdf5_filename: Path,
+        pipeline: "WaveformPipeline",
+        computation_cfg: ComputationConfig,
+        save_fit_data: bool,
+    ) -> "tuple[MixtureModelAndDatasets, StableWaveformFeatures]":
+        from ..clustering import (
+            SimpleMatrixFeatures,
+            StableWaveformFeatures,
+            TMMRefinement,
+            get_clusterer,
+        )
+
+        assert self.motion is not None
+        tpca = pipeline.get_transformer(self.pca_ds)
+
+        # build sorting object
+        load_features = ["times_seconds", *self.load_feat_names]
+        sorting = DARTsortSorting.from_peeling_hdf5(
+            h5_path=hdf5_filename,
+            load_feature_names=load_features,
+            load_all_features=False,
+            load_simple_features=False,
+        )
+        if sorting.labels is None:
+            assert self.clustering_cfg is not None
+
+        # build clusterer
+        ref_cfgs = self.pre_gmm_refinement_cfgs or []
+        ref_cfgs = [*ref_cfgs, self.gmm_refinement_cfg]
+        clus = get_clusterer(
+            clustering_cfg=self.clustering_cfg,
+            refinement_cfgs=ref_cfgs,
+            computation_cfg=computation_cfg,
+            save_labels_dir=hdf5_filename.parent if save_fit_data else None,
+            initial_name="classifier_initial",
+            refine_labels_fmt="classifier{stepname}",
+        )
+        assert isinstance(clus, TMMRefinement)
+
+        # build features, init mixture model
+        simple_features = SimpleMatrixFeatures.from_config(
+            sorting=sorting,
+            motion=self.motion,
+            clustering_features_cfg=self.clustering_features_cfg,
+            computation_cfg=computation_cfg,
+        )
+        stable_features = StableWaveformFeatures.from_config(
+            sorting=sorting,
+            motion=self.motion,
+            clustering_features_cfg=self.clustering_features_cfg,
+            computation_cfg=computation_cfg,
+            interpolate=clus.needs_interpolated_features(),
+        )
+        mix_data = clus.get_model(
+            features=simple_features,
+            stable_features=stable_features,
+            sorting=sorting,
+            motion=self.motion,
+            tpca=tpca,
+        )
+        return mix_data, stable_features
+
+
+class TruncatedMixtureModelTransformer(BaseMixtureModelTransformer):
+    def needs_fit(self):
+        return not hasattr(self, "tmm")
 
     def register_cpu_workers(self, workers: int):
         self.workers = workers
@@ -210,60 +280,12 @@ class TruncatedMixtureModelTransformer(BaseWaveformFeaturizer):
         computation_cfg: ComputationConfig,
         save_fit_data: bool = False,
     ) -> None:
-        from ..clustering import (
-            SimpleMatrixFeatures,
-            StableWaveformFeatures,
-            TMMRefinement,
-            get_clusterer,
-        )
-
         del recording
-        assert self.motion is not None
-        tpca = pipeline.get_transformer(self.pca_ds)
-
-        # build sorting object
-        load_features = ["times_seconds", *self.load_feat_names]
-        sorting = DARTsortSorting.from_peeling_hdf5(
-            h5_path=hdf5_filename,
-            load_feature_names=load_features,
-            load_all_features=False,
-            load_simple_features=False,
-        )
-        if sorting.labels is None:
-            assert self.clustering_cfg is not None
-
-        # build clusterer
-        ref_cfgs = self.pre_gmm_refinement_cfgs or []
-        ref_cfgs = [*ref_cfgs, self.gmm_refinement_cfg]
-        clus = get_clusterer(
-            clustering_cfg=self.clustering_cfg,
-            refinement_cfgs=ref_cfgs,
+        mix_data, stable_features = self._fit_mixture(
+            hdf5_filename=hdf5_filename,
+            pipeline=pipeline,
             computation_cfg=computation_cfg,
-            save_labels_dir=hdf5_filename.parent if save_fit_data else None,
-            initial_name="classifier_initial",
-            refine_labels_fmt="classifier{stepname}",
-        )
-        assert isinstance(clus, TMMRefinement)
-
-        # build features, init mixture model
-        simple_features = SimpleMatrixFeatures.from_config(
-            sorting=sorting,
-            motion=self.motion,
-            clustering_features_cfg=self.clustering_features_cfg,
-            computation_cfg=computation_cfg,
-        )
-        stable_features = StableWaveformFeatures.from_config(
-            sorting=sorting,
-            motion=self.motion,
-            clustering_features_cfg=self.clustering_features_cfg,
-            computation_cfg=computation_cfg,
-        )
-        mix_data: MixtureModelAndDatasets = clus.get_tmm(
-            features=simple_features,
-            stable_features=stable_features,
-            sorting=sorting,
-            motion=self.motion,
-            tpca=tpca,
+            save_fit_data=save_fit_data,
         )
         assert mix_data.tmm.noise is not None
         self.feature_rank = mix_data.tmm.noise.rank
@@ -278,7 +300,7 @@ class TruncatedMixtureModelTransformer(BaseWaveformFeaturizer):
         # and not needed for inference
         # one could implement serialization logic for them, I just didn't
         mix_data.tmm.erp = None
-        self.tmm: TruncatedMixtureModel = mix_data.tmm
+        self.tmm: TruncatedMixtureModel = cast(TruncatedMixtureModel, mix_data.tmm)
         self.register_buffer("neighborhoods", mix_data.tmm.neighb_cov.b.obs_ix.clone())
         _, self.workers = handle_negative_jobs(
             computation_cfg.actual_n_jobs(small=True)
@@ -390,6 +412,173 @@ class TruncatedMixtureModelTransformer(BaseWaveformFeaturizer):
         }
         if self.save_neighborhood_ids:
             res["neighborhood_ids"] = neighborhood_ids.to(dtype=torch.int32)
+        return res
+
+
+class ForwardMixtureModelTransformer(BaseMixtureModelTransformer):
+    def needs_fit(self):
+        return not hasattr(self, "model")
+
+    def fit_from_disk(
+        self,
+        *,
+        recording: BaseRecording,
+        hdf5_filename: Path,
+        pipeline: "WaveformPipeline",
+        computation_cfg: ComputationConfig,
+        save_fit_data: bool = False,
+    ) -> None:
+        from ..clustering.forward_mixture import (
+            ForwardMixtureModel,
+            ShiftNeighborhoods,
+            train_coverage_lut,
+        )
+
+        del recording
+        assert self.motion is not None
+        mix_data, _ = self._fit_mixture(
+            hdf5_filename=hdf5_filename,
+            pipeline=pipeline,
+            computation_cfg=computation_cfg,
+            save_fit_data=save_fit_data,
+        )
+        model = mix_data.tmm
+        assert isinstance(model, ForwardMixtureModel)
+        assert model.noise is not None
+        self.feature_rank = model.noise.rank
+
+        channel_index = self.b.channel_index.numpy(force=True)
+        shift_neighbs = ShiftNeighborhoods.from_channel_index(
+            motion=self.motion,
+            channel_index=channel_index,
+            device=model.b.means.device,
+        )
+        lut = train_coverage_lut(
+            lut=model.lut,
+            train_neighborhoods=mix_data.train_data.neighborhoods,
+            neighborhoods=shift_neighbs.stable_neighbs,
+        )
+        model.extend_to_neighborhoods_(
+            shift_neighbs=shift_neighbs,
+            lut=lut,
+            motion=self.motion,
+            refinement_cfg=self.gmm_refinement_cfg,
+        )
+        self.model: ForwardMixtureModel = model
+        self._register_shift_neighborhoods(shift_neighbs)
+        del mix_data
+        cleanup_and_log_gpu_usage(
+            computation_cfg=computation_cfg, message=f"{self.__class__.__name__}: Free"
+        )
+
+    def _register_shift_neighborhoods(self, shift_neighbs: "ShiftNeighborhoods"):
+        self.min_n_pitches_shift = shift_neighbs.min_n_pitches_shift
+        self.register_buffer(
+            "probe_neighb_ids", shift_neighbs.probe_neighb_ids.clone(), persistent=False
+        )
+        self.register_buffer(
+            "stable_neighb_ids_by_shift",
+            shift_neighbs.stable_neighb_ids_by_shift.clone(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "drift_neighb_ids_by_shift",
+            shift_neighbs.drift_neighb_ids_by_shift.clone(),
+            persistent=False,
+        )
+        neighb_candidates = self.model.lut.full_proposal_candidates()
+        self.register_buffer("neighb_candidates", neighb_candidates, persistent=False)
+        self.register_buffer(
+            "neighb_candidate_counts",
+            (neighb_candidates >= 0).sum(1),
+            persistent=False,
+        )
+
+    def _other_pre_load_state(self, state_dict, prefix):
+        from ..clustering.forward_mixture import ForwardMixtureModel
+
+        assert self.motion is not None
+        self.feature_rank = state_dict[f"{prefix}_extra_state"]["feature_rank"]
+        model_prefix = f"{prefix}model."
+        model_dict = {
+            k.removeprefix(model_prefix): v
+            for k, v in state_dict.items()
+            if k.startswith(model_prefix)
+        }
+        self.model, shift_neighbs = ForwardMixtureModel.from_state_dict(
+            state_dict=model_dict,
+            motion=self.motion,
+            channel_index=self.b.channel_index.numpy(force=True),
+            refinement_cfg=self.gmm_refinement_cfg,
+        )
+        self._register_shift_neighborhoods(shift_neighbs)
+
+    def transform(self, waveforms, *, channels, **spike_data):
+        from ..clustering.forward_mixture import ForwardMixtureModel
+        from ..clustering.mixture import (
+            SpikeDataBatch,
+            _whiten_and_noise_score_batch,
+            labels_from_scores_,
+        )
+
+        assert self.motion is not None
+        model: ForwardMixtureModel = self.model
+        n = channels.shape[0]
+        features = spike_data[self.pca_ds][:, : self.feature_rank].nan_to_num()
+        if self.motion_depth_mode == "localization":
+            z = spike_data[self.loc_ds][:, 2].numpy(force=True)
+        elif self.motion_depth_mode == "channel":
+            z = self.b.geom[channels, 1].numpy(force=True)
+        else:
+            panic(self.motion_depth_mode)
+        probe_disp, n_pitches_shift = self.motion.pitch_shifts(
+            times_s=spike_data["times_seconds"].numpy(force=True), depths_um=z
+        )
+        drift_phases = probe_disp / self.motion.pitch - n_pitches_shift
+        shift_ix = n_pitches_shift - self.min_n_pitches_shift
+        assert shift_ix.min() >= 0
+        assert shift_ix.max() < self.b.stable_neighb_ids_by_shift.shape[1]
+        shift_ix = torch.asarray(shift_ix, device=channels.device)
+
+        probe_neighb_ids = self.b.probe_neighb_ids[channels]
+        stable_neighb_ids = self.b.stable_neighb_ids_by_shift[channels, shift_ix]
+        drift_neighb_ids = self.b.drift_neighb_ids_by_shift[channels, shift_ix]
+        whitenedx, noise_logliks = _whiten_and_noise_score_batch(
+            x=features.reshape(n, -1),
+            neighb_ids=probe_neighb_ids,
+            neighb_cov=model.neighb_cov,
+        )
+        candidates = self.b.neighb_candidates[stable_neighb_ids]
+        cand_count = self.b.neighb_candidate_counts[stable_neighb_ids].sum()
+        batch = SpikeDataBatch(
+            batch=None,
+            stable_neighb_ids=stable_neighb_ids,
+            xt=None,
+            whitenedx=whitenedx,
+            noise_logliks=noise_logliks,
+            CmoCooinvx=None,
+            probe_neighb_ids=probe_neighb_ids,
+            drift_neighb_ids=drift_neighb_ids,
+            drift_phases=torch.asarray(
+                drift_phases, dtype=whitenedx.dtype, device=whitenedx.device
+            ),
+            candidates=candidates,
+            sample_weights=None,
+            candidate_count=int(cand_count.item()),
+        )
+        scores = model.score_batch(
+            batch, n_candidates=self.n_candidates, allow_blanks=True
+        )
+        labels = labels_from_scores_(scores)
+
+        res = {
+            "labels": labels.to(dtype=torch.int32),
+            "gmm_candidates": scores.candidates.to(dtype=torch.int32),
+            "gmm_log_liks": scores.log_liks,
+            "gmm_responsibilities": scores.responsibilities,
+        }
+        if self.save_neighborhood_ids:
+            res["neighborhood_ids"] = stable_neighb_ids.to(dtype=torch.int32)
         return res
 
 

@@ -82,8 +82,6 @@ def set_log_level(level: int | str):
         raise TypeError(f"Can't handle {level} ({type(level)})")
     package_logger.setLevel(ilevel)
 
-    # TODO(prose):
-    # - handler is added only when no handler exists on this logger or its ancestors
     if not package_logger.hasHandlers():
         handler = StreamHandler()
         handler.setFormatter(Formatter(BASIC_FORMAT))

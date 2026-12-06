@@ -22,6 +22,7 @@ from ..clustering.mixture import (
     TruncatedSpikeData,
     evaluate_group_demolitions,
     instantiate_and_bootstrap_tmm,
+    interp_split_features,
     labels_from_scores,
     labels_from_scores_,
     mean_responsibilities,
@@ -1503,7 +1504,7 @@ def mixture_vis_data(
     times_s = sorting.times_seconds
 
     return MixtureVisData(
-        tmm=mix_data.tmm,
+        tmm=mix_data.tmm,  # ty: ignore[invalid-argument-type]
         train_data=mix_data.train_data,
         val_data=mix_data.val_data,
         full_data=mix_data.full_data,
@@ -1768,16 +1769,20 @@ def vis_split_interpolation(
     )
     assert split_data is not None
 
-    kmeans_responsibilities, kmeans_x, kmeans_chans = try_kmeans(
+    split_x, split_chans = interp_split_features(
         data=split_data,
-        k=mix_data.tmm.p.split_k,
         erp=erp,
-        gen=mix_data.tmm.rg,
         feature_rank=mix_data.tmm.noise.rank,
-        min_count=mix_data.tmm.p.min_count,
         min_channel_count=mix_data.tmm.p.min_channel_count,
-        debug=True,
         whiten=whiten,
+    )
+    kmeans_responsibilities, kmeans_x, kmeans_chans = try_kmeans(
+        x=split_x,
+        channels=split_chans,
+        k=mix_data.tmm.p.split_k,
+        gen=mix_data.tmm.rg,
+        min_count=mix_data.tmm.p.min_count,
+        debug=True,
     )
 
     n_spikes = split_data.N

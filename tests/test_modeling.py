@@ -217,27 +217,27 @@ def test_truncated_mixture(
                 assert split_data is not None
                 assert tmm.erp is not None
                 assert tmm.noise is not None
-                kmeans_responsibliities, *_ = mixture.try_kmeans(
+                split_x, split_chans = mixture.interp_split_features(
                     data=split_data,
-                    k=kmeansk,
                     erp=tmm.erp,
-                    gen=tmm.rg,
                     feature_rank=tmm.noise.rank,
-                    min_count=tmm.p.min_count,
                     min_channel_count=tmm.p.min_channel_count,
+                    whiten=False,
+                )
+                kmeans_responsibliities, *_ = mixture.try_kmeans(
+                    x=split_x,
+                    channels=split_chans,
+                    k=kmeansk,
+                    gen=tmm.rg,
+                    min_count=tmm.p.min_count,
                 )
                 assert kmeans_responsibliities is not None
                 n_kmeans_units = kmeans_responsibliities.shape[1]
-                split_fit = mixture.TruncatedMixtureModel.initialize_from_dense_data_and_responsibilities(
+                split_fit = tmm.fit_dense_blocks(
                     data=mixture.ComponentBlockData.single(
                         split_data, torch.arange(n_kmeans_units)
                     ),
                     responsibilities=kmeans_responsibliities,
-                    p=tmm.p,
-                    signal_rank=tmm.signal_rank,
-                    erp=tmm.erp,
-                    noise=tmm.noise,
-                    neighb_cov=tmm.neighb_cov,
                     total_log_proportions=tmm.b.log_proportions[unit_id][None],
                 )
                 split_model = split_fit.model
@@ -253,6 +253,7 @@ def test_truncated_mixture(
                     means=split_model.b.means,
                     sub_proportions=kmeans_responsibliities.mean(0),
                     bases=split_model.b.bases if tmm.signal_rank else None,
+                    footprint_masks=None,
                 )
                 split_results.append(split_result)
 
@@ -496,7 +497,7 @@ def test_stacked_block_fit(
     else:
         p = replace(tmm.p, em_iters=8, elbo_atol=-math.inf)
     groups = [torch.tensor([0, 1]), torch.tensor([2, 3]), torch.tensor([4])]
-    width = max(g.numel() for g in groups)
+    max_block_units = max(g.numel() for g in groups)
     block_ixs = []
     block_resps = []
     for g in groups:
@@ -510,16 +511,14 @@ def test_stacked_block_fit(
         [tmm.b.log_proportions[g].logsumexp(dim=0) for g in groups]
     )
 
+    assert tmm.signal_rank == signal_rank
+    tmm.p = p
+
     def fit(blocks, responsibilities, total_log_proportions):
-        return mixture.TruncatedMixtureModel.initialize_from_dense_data_and_responsibilities(
+        return tmm.fit_dense_blocks(
             data=blocks,
             responsibilities=responsibilities,
-            signal_rank=signal_rank,
-            erp=tmm.erp,
-            noise=tmm.noise,
-            neighb_cov=tmm.neighb_cov,
             total_log_proportions=total_log_proportions,
-            p=p,
             fix_responsibilities=fix_responsibilities,
         )
 
@@ -539,7 +538,7 @@ def test_stacked_block_fit(
     stacked = fit(
         stacked_data,
         torch.concatenate(
-            [F.pad(r, (0, width - r.shape[1])) for r in block_resps], dim=0
+            [F.pad(r, (0, max_block_units - r.shape[1])) for r in block_resps], dim=0
         ),
         total_lps,
     )
@@ -657,7 +656,7 @@ def test_accumulate_R(moppca_simulations, hat_dim):
     dense = train_data.dense_slice(torch.arange(train_data.N, device=device))
     dense = replace(dense, batch_size=256)
     data = mixture.ComponentBlockData.single(dense, tmm.unit_ids)
-    for batch, scands, local_luts in data.to_batches(tmm.lut):
+    for batch, scands, local_luts in tmm._block_batches(data):
         _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen)
 
 

@@ -26,6 +26,7 @@ from . import (
     cluster_util,
     density,
     forward_backward,
+    forward_mixture,
     kmeans,
     mixture,
     refine_util,
@@ -112,6 +113,7 @@ def get_clusterer(
 class Clusterer:
     _needs_stable_features = False
     _needs_simple_features = False
+    _needs_interpolated_features = False
 
     def __init__(
         self,
@@ -135,6 +137,9 @@ class Clusterer:
 
     def needs_stable_features(self):
         return self._needs_stable_features
+
+    def needs_interpolated_features(self):
+        return self._needs_interpolated_features
 
     def __str__(self):
         return self.__class__.__name__
@@ -765,6 +770,12 @@ class Refinement(Clusterer):
     def needs_stable_features(self):
         return self.clusterer.needs_stable_features() or self._needs_stable_features
 
+    def needs_interpolated_features(self):
+        return (
+            self.clusterer.needs_interpolated_features()
+            or self._needs_interpolated_features
+        )
+
     def __str__(self):
         return f"{self.clusterer!s}, {self.__class__.__name__}"
 
@@ -815,6 +826,7 @@ refinement_strategies["none"] = Refinement
 
 class TMMRefinement(Refinement):
     _needs_stable_features = True
+    _needs_interpolated_features = True
 
     def _demix(
         self,
@@ -857,9 +869,9 @@ class TMMRefinement(Refinement):
             motion=motion,
         )
 
-    def get_tmm(
+    def get_model(
         self,
-        features: SimpleMatrixFeatures,
+        features: SimpleMatrixFeatures | None,
         stable_features: StableWaveformFeatures | None,
         sorting: DARTsortSorting,
         motion: MotionInfo,
@@ -884,6 +896,41 @@ class TMMRefinement(Refinement):
 
 
 refinement_strategies["tmm"] = TMMRefinement
+
+
+class ForwardRefinement(TMMRefinement):
+    _needs_interpolated_features = False
+
+    def _demix(
+        self,
+        features: SimpleMatrixFeatures | None,
+        stable_features: StableWaveformFeatures | None,
+        sorting: DARTsortSorting,
+        motion: MotionInfo,
+        skip_final_assign_and_return_mix_data=False,
+        tpca: "BaseTemporalPCA | None" = None,
+    ):
+        del features
+        assert stable_features is not None
+        res = forward_mixture.forward_demix(
+            sorting=sorting,
+            motion=motion,
+            tpca=tpca,
+            refinement_cfg=self.refinement_cfg,
+            stable_features=stable_features,
+            computation_cfg=self.computation_cfg,
+            save_step_labels_format=self.labels_fmt,
+            save_step_labels_dir=self.save_labels_dir,
+            save_cfg=self.save_cfg,
+            seed=self.refinement_cfg.sampling_cfg.seed,
+            skip_final_assign_and_return_mix_data=skip_final_assign_and_return_mix_data,
+        )
+        gc.collect()
+        torch.cuda.empty_cache()
+        return res
+
+
+refinement_strategies["forward"] = ForwardRefinement
 
 
 class PCMergeRefinement(Refinement):

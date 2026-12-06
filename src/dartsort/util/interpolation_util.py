@@ -156,7 +156,7 @@ def interpolate_by_chunk(
         if store_on_disk:
             out[sli] = chunk_out.numpy(force=True)
         else:
-            out[sli] = chunk_out.to(out)
+            out[sli] = chunk_out.to(out)  # ty: ignore[no-matching-overload]
         del chunk_out
 
     return erp, out

@@ -1,3 +1,4 @@
+import tempfile
 from typing import Self, cast
 
 import h5py
@@ -23,6 +24,7 @@ from ..util.interpolation_util import (
     SpikeNeighborhoods,
     StableFeaturesInterpolator,
     interpolate_by_chunk,
+    pad_geom,
 )
 from ..util.job_util import ensure_computation_config
 from ..util.logging_util import get_logger
@@ -243,9 +245,41 @@ class StableWaveformFeatures:
     # n, nc_extract
     channels: Tensor
     # n, rank, nc_extract
-    features: Tensor | np.ndarray
+    interp_features: Tensor | np.ndarray | None
     neighborhoods: SpikeNeighborhoods
     erp: StableFeaturesInterpolator
+    main_channels: np.ndarray
+    probe_disp: np.ndarray
+    n_pitches_shift: np.ndarray
+    tpca_waveforms: Tensor | np.ndarray | None
+
+    def interpolated_features(
+        self, ixs: np.ndarray, chunk_size: int = 2**16
+    ) -> Tensor:
+        if self.interp_features is not None:
+            return _read_ix_maybe_mmap(self.interp_features, ixs)
+        assert self.tpca_waveforms is not None
+        device = self.erp.b.source_geom.device
+        dtype = self.erp.b.source_geom.dtype
+        shape = len(ixs), self.tpca_waveforms.shape[1], self.channels.shape[1]
+        out = torch.empty(shape, dtype=dtype)
+        for i0 in range(0, len(ixs), chunk_size):
+            chunk = ixs[i0 : i0 + chunk_size]
+            chunk_out = self.erp.interp(
+                features=_read_ix_maybe_mmap(self.tpca_waveforms, chunk).to(
+                    device, dtype
+                ),
+                source_main_channels=torch.as_tensor(
+                    self.main_channels[chunk], device=device
+                ),
+                target_channels=self.channels[chunk],
+                source_shifts=torch.as_tensor(
+                    self.probe_disp[chunk], dtype=dtype, device=device
+                ),
+                allow_destroy=True,
+            )
+            out[i0 : i0 + len(chunk)] = chunk_out.nan_to_num_().to(out)
+        return out
 
     @classmethod
     def from_config(
@@ -255,6 +289,7 @@ class StableWaveformFeatures:
         motion: MotionInfo,
         clustering_features_cfg: ClusteringFeaturesConfig = default_clustering_features_cfg,
         computation_cfg: ComputationConfig | None = None,
+        interpolate: bool = True,
     ) -> Self:
         computation_cfg = ensure_computation_config(computation_cfg)
         shifts, n_pitches_shift = motion.pitch_shifts(
@@ -278,9 +313,11 @@ class StableWaveformFeatures:
             neighborhoods=neighborhoods,
         )
 
-        if hasattr(sorting, clustering_features_cfg.pca_dataset_name):
+        rank = clustering_features_cfg.feature_rank
+        tpca_waveforms = None
+        if interpolate and hasattr(sorting, clustering_features_cfg.pca_dataset_name):
             features = getattr(sorting, clustering_features_cfg.pca_dataset_name)
-            erp, features = interpolate_by_chunk(
+            erp, interp_features = interpolate_by_chunk(
                 mask=np.ones(len(sorting), dtype=np.bool_),
                 dataset=features,
                 geom=motion.geom,
@@ -289,17 +326,17 @@ class StableWaveformFeatures:
                 shifts=shifts,
                 registered_geom=motion.rgeom,
                 target_channels=channels,
-                trim_to_rank=clustering_features_cfg.feature_rank,
+                trim_to_rank=rank,
                 params=clustering_features_cfg.interp_params.normalize(),
                 device=computation_cfg.actual_device(),
                 store_on_disk=computation_cfg.low_memory,
                 tmpdir_parent=computation_cfg.maybe_tmpdir_parent(),
                 nan_to_num=True,
             )
-        else:
+        elif interpolate:
             assert sorting.parent_h5_path is not None
             with h5py.File(sorting.parent_h5_path, "r", locking=False) as h5:
-                erp, features = interpolate_by_chunk(
+                erp, interp_features = interpolate_by_chunk(
                     mask=np.ones(len(sorting), dtype=np.bool_),
                     dataset=h5[clustering_features_cfg.pca_dataset_name],
                     geom=motion.geom,
@@ -308,30 +345,77 @@ class StableWaveformFeatures:
                     shifts=shifts,
                     registered_geom=motion.rgeom,
                     target_channels=channels,
-                    trim_to_rank=clustering_features_cfg.feature_rank,
+                    trim_to_rank=rank,
                     params=clustering_features_cfg.interp_params.normalize(),
                     device=computation_cfg.actual_device(),
                     store_on_disk=computation_cfg.low_memory,
                     tmpdir_parent=computation_cfg.maybe_tmpdir_parent(),
                     nan_to_num=True,
                 )
+        else:
+            if hasattr(sorting, clustering_features_cfg.pca_dataset_name):
+                tpca_waveforms = _trimmed_copy(
+                    getattr(sorting, clustering_features_cfg.pca_dataset_name),
+                    rank,
+                    computation_cfg,
+                )
+            else:
+                assert sorting.parent_h5_path is not None
+                with h5py.File(sorting.parent_h5_path, "r", locking=False) as h5:
+                    tpca_waveforms = _trimmed_copy(
+                        h5[clustering_features_cfg.pca_dataset_name],
+                        rank,
+                        computation_cfg,
+                    )
+            device = computation_cfg.actual_device()
+            dtype = torch.from_numpy(np.empty((), dtype=tpca_waveforms.dtype)).dtype
+            erp = StableFeaturesInterpolator(
+                source_geom=pad_geom(motion.geom, dtype=dtype, device=device),
+                target_geom=pad_geom(motion.rgeom, dtype=dtype, device=device),
+                channel_index=torch.as_tensor(sorting.channel_index, device=device),
+                params=clustering_features_cfg.interp_params.normalize(),
+            )
+            interp_features = None
 
         logger.dartsortdebug(
-            f"StableWaveformFeatures {features.shape=} {computation_cfg.low_memory=}."
+            f"StableWaveformFeatures interpolated: {interpolate}, "
+            f"{computation_cfg.low_memory=}."
         )
-
         return cls(
             channels=channels,
-            features=features,
+            interp_features=interp_features,
             neighborhoods=spike_neighborhoods,
             erp=erp,
+            main_channels=np.asarray(sorting.channels),
+            probe_disp=np.asarray(shifts),
+            n_pitches_shift=np.asarray(n_pitches_shift),
+            tpca_waveforms=tpca_waveforms,
         )
 
 
 # -- helpers
 
 
-def _read_ix_maybe_mmap(x: Tensor | np.ndarray, ix: Tensor | np.ndarray | slice) -> Tensor:
+def _trimmed_copy(
+    dataset: "np.ndarray | h5py.Dataset",
+    rank: int,
+    computation_cfg: ComputationConfig,
+    chunk_size: int = 2**16,
+) -> np.ndarray:
+    shape = (dataset.shape[0], min(rank, dataset.shape[1]), dataset.shape[2])
+    if computation_cfg.low_memory:
+        with tempfile.TemporaryFile(dir=computation_cfg.maybe_tmpdir_parent()) as f:
+            out = np.memmap(f, dtype=dataset.dtype, mode="w+", shape=shape)
+    else:
+        out = np.empty(shape, dtype=dataset.dtype)
+    for i0 in range(0, shape[0], chunk_size):
+        out[i0 : i0 + chunk_size] = np.asarray(dataset[i0 : i0 + chunk_size, :rank])
+    return out
+
+
+def _read_ix_maybe_mmap(
+    x: Tensor | np.ndarray, ix: Tensor | np.ndarray | slice
+) -> Tensor:
     if isinstance(x, Tensor):
         return x[ix]
     if isinstance(ix, slice):
@@ -390,6 +474,7 @@ def _interpolate_main_channel_features(
             show_progress=False,
         )
     assert feats.shape[2] == 1  # just one channel here
+    assert isinstance(feats, Tensor)
     return feats[:, :, 0]
 
 
@@ -659,7 +744,7 @@ def count_non_finite(x: np.ndarray):
     npinf = 0
     nninf = 0
     nna = 0
-    for i in numba.prange(x.shape[0]):  # ty: ignore[not-iterable]
+    for i in numba.prange(x.shape[0]):
         xi = x[i]
         if np.isposinf(xi):
             npinf += 1

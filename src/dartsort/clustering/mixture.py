@@ -107,6 +107,7 @@ from .kmeans import _one_gumbel_nolog, batched_kmeans
 
 if TYPE_CHECKING:
     from ..transform.temporal_pca import BaseTemporalPCA
+    from .forward_mixture import ForwardSufficientStatistics
 
 logger = get_logger(__name__)
 pnoid = logger.isEnabledFor(DARTSORTVERBOSE)
@@ -140,7 +141,6 @@ def tmm_demix(
     """
     global pnoid
     pnoid = logger.isEnabledFor(DARTSORTVERBOSE)
-    prog_level = 1 + logger.isEnabledFor(DARTSORTVERBOSE)
 
     saving = save_step_labels_dir is not None and (
         save_cfg is None or save_cfg.save_intermediate_labels
@@ -159,7 +159,42 @@ def tmm_demix(
         save_kwargs=_init_save_kw if saving else None,
     )
     tmm, train_data, val_data, full_data, train_ixs, _ = mix_data
+    demixed = demix_base_impl(
+        tmm=tmm,
+        train_data=train_data,
+        val_data=val_data,
+        full_data=full_data,
+        train_ixs=train_ixs,
+        sorting=sorting,
+        refinement_cfg=refinement_cfg,
+        save_step_labels_format=save_step_labels_format,
+        save_step_labels_dir=save_step_labels_dir,
+        save_cfg=save_cfg,
+        skip_final_assign=skip_final_assign_and_return_mix_data,
+    )
+    if skip_final_assign_and_return_mix_data:
+        return mix_data
+    return demixed
 
+
+def demix_base_impl(
+    *,
+    tmm: "BaseMixtureModel",
+    train_data: "TruncatedSpikeData",
+    val_data: "TruncatedSpikeData | None",
+    full_data: "StreamingSpikeData | None",
+    train_ixs: Tensor | slice,
+    sorting: DARTsortSorting,
+    refinement_cfg: RefinementConfig,
+    save_step_labels_format: str | None,
+    save_step_labels_dir: Path | None,
+    save_cfg: DARTsortInternalConfig | None,
+    skip_final_assign: bool,
+) -> DARTsortSorting | None:
+    prog_level = 1 + logger.isEnabledFor(DARTSORTVERBOSE)
+    saving = save_step_labels_dir is not None and (
+        save_cfg is None or save_cfg.save_intermediate_labels
+    )
     save_kw = dict(
         save_step_labels_format=save_step_labels_format,
         full_data=full_data,
@@ -227,11 +262,11 @@ def tmm_demix(
                 )
 
             stepname = f"tmm{outer_it}{inner_it}{step_type}"
-            if saving and (not is_final or skip_final_assign_and_return_mix_data):
+            if saving and (not is_final or skip_final_assign):
                 save_tmm_labels(tmm=tmm, stepname=stepname, **save_kw)  # type: ignore
 
-    if skip_final_assign_and_return_mix_data:
-        return mix_data
+    if skip_final_assign:
+        return None
 
     # final assignments
     assert full_data is not None
@@ -266,7 +301,7 @@ RobustnessStrategy = Literal["none", "huber"]
 
 
 class MixtureModelAndDatasets(NamedTuple):
-    tmm: "TruncatedMixtureModel"
+    tmm: "BaseMixtureModel"
     train_data: "TruncatedSpikeData"
     val_data: "TruncatedSpikeData | None"
     full_data: "StreamingSpikeData | None"
@@ -864,6 +899,7 @@ class TMMParams:
     merge_jitter_ms: float
     merge_censor_ms: float
     merge_min_violation_evidence: float
+    distance_min_count_overlap: float
 
     @classmethod
     def from_refinement_cfg(cls, refinement_cfg: RefinementConfig):
@@ -872,6 +908,7 @@ class TMMParams:
             split_max_distance=refinement_cfg.split_distance_threshold,
             split_friend_distance=refinement_cfg.split_friend_distance,
             merge_max_distance=refinement_cfg.merge_distance_threshold,
+            distance_min_count_overlap=refinement_cfg.distance_min_count_overlap,
             distance_kind=refinement_cfg.distance_metric,
             min_count=refinement_cfg.min_count,
             split_min_count=refinement_cfg.split_min_count,
@@ -915,9 +952,9 @@ class BadNumbersError(ValueError):
 
 
 @databag
-class TruncatedEStepResult:
+class EStepResult:
     candidates: Tensor
-    stats: SufficientStatistics
+    stats: "SufficientStatistics | ForwardSufficientStatistics"
     elbo: Tensor
 
 
@@ -932,6 +969,7 @@ class SuccessfulSplitCaseResult:
     means: Tensor
     sub_proportions: Tensor
     bases: Tensor | None
+    footprint_masks: Tensor | None
 
 
 SplitCaseResult = SuccessfulSplitCaseResult | None
@@ -941,7 +979,7 @@ SplitCaseResult = SuccessfulSplitCaseResult | None
 class SplitCaseDebugInfo:
     bailed: bool = False
     bail_reason: str | None = None
-    split_model: "TruncatedMixtureModel | None" = None
+    split_model: "BaseMixtureModel | None" = None
     kmeans_x: Tensor | None = None
     kmeans_chans: Tensor | None = None
     kmeans_responsibilities: Tensor | None = None
@@ -976,7 +1014,7 @@ class ModelSelectionContext:
     @classmethod
     def from_model(
         cls,
-        tmm: "TruncatedMixtureModel",
+        tmm: "BaseMixtureModel",
         train_data: "TruncatedSpikeData",
         eval_data: "TruncatedSpikeData | None",
         show_progress: int = 0,
@@ -1068,6 +1106,7 @@ class SuccessfulGroupMergeResult:
     means: Tensor
     sub_proportions: Tensor
     bases: Tensor | None
+    footprint_masks: Tensor | None
 
 
 # none means "accept the full model"
@@ -1424,7 +1463,7 @@ class ComponentBlockData:
         return self.block_unit_ids.shape[0]
 
     @property
-    def width(self) -> int:
+    def max_block_units(self) -> int:
         return self.block_unit_ids.shape[1]
 
     @classmethod
@@ -1481,6 +1520,34 @@ class ComponentBlockData:
         )
         return kept, indices
 
+    def keep_units_by_resp(
+        self, keep: Tensor, responsibilities: Tensor
+    ) -> tuple[Self, Tensor]:
+        assert keep.shape == self.block_unit_ids.shape
+        assert responsibilities.shape == (self.N, self.max_block_units)
+        block_unit_ids = contiguous_block_unit_ids(keep.sum(dim=1))
+        new_unit_block_ix = torch.where(
+            keep, keep.cumsum(dim=1) - 1, block_unit_ids.shape[1]
+        )
+        kept_resp = responsibilities.new_zeros((self.N, block_unit_ids.shape[1] + 1))
+        kept_resp.scatter_(1, new_unit_block_ix[self.block_ids], responsibilities)
+        return self.with_block_unit_ids(block_unit_ids), kept_resp[:, :-1]
+
+    def block_weights(self) -> Tensor:
+        weights = self.data.sample_weights
+        if weights is not None:
+            weights = weights.double()
+        block_weights = torch.bincount(
+            self.block_ids, weights=weights, minlength=self.n_blocks
+        )
+        return block_weights.double()
+
+    def unit_block_ids(self, n_units: int) -> Tensor:
+        valid = (self.block_unit_ids >= 0).nonzero(as_tuple=True)
+        unit_block_ids = self.block_unit_ids.new_full((n_units,), -1)
+        unit_block_ids[self.block_unit_ids[valid]] = valid[0]
+        return unit_block_ids
+
     def with_block_unit_ids(self, block_unit_ids: Tensor) -> Self:
         return self.__class__(
             data=self.data,
@@ -1496,7 +1563,11 @@ class ComponentBlockData:
         return units.where(covered, -1)
 
     def to_batches(
-        self, lut: NeighborhoodLUT
+        self,
+        lut: NeighborhoodLUT,
+        *,
+        sparse_lut: NeighborhoodLUT,
+        sparse_neighb_ids: Tensor,
     ) -> list[tuple[SpikeDataBatch, SparseCandidates, BatchLocalLUTs]]:
         """Convert dense data to a batch, which means picking candidates.
 
@@ -1511,7 +1582,7 @@ class ComponentBlockData:
         candidates = self.unit_candidates(lut)
         d = self.data
         sparse_batches = _sparse_candidate_batches(
-            candidates, d.stable_neighb_ids, lut, batch_size=d.batch_size
+            candidates, sparse_neighb_ids, sparse_lut, batch_size=d.batch_size
         )
 
         batches = []
@@ -1548,17 +1619,17 @@ class ComponentBlockData:
         )
 
 
-def contiguous_block_unit_ids(widths: Tensor) -> Tensor:
-    widths = torch.as_tensor(widths)
-    starts = widths.cumsum(dim=0) - widths
-    slot = torch.arange(int(widths.max()), device=widths.device)
-    block_unit_ids = starts[:, None] + slot[None, :]
-    return block_unit_ids.where(slot[None, :] < widths[:, None], -1)
+def contiguous_block_unit_ids(block_n_units: Tensor) -> Tensor:
+    block_n_units = torch.as_tensor(block_n_units)
+    starts = block_n_units.cumsum(dim=0) - block_n_units
+    unit_block_ix = torch.arange(int(block_n_units.max()), device=block_n_units.device)
+    block_unit_ids = starts[:, None] + unit_block_ix[None, :]
+    return block_unit_ids.where(unit_block_ix[None, :] < block_n_units[:, None], -1)
 
 
 @databag
 class ComponentBlockFitResult:
-    model: "TruncatedMixtureModel"
+    model: "BaseMixtureModel"
     data: ComponentBlockData
     responsibilities: Tensor
     valid: Tensor
@@ -2599,7 +2670,10 @@ class BaseMixtureModel(BModule):
     noise_log_prop: Tensor
     lut: "NeighborhoodLUT"
     lut_params: Any
+    rg: torch.Generator
+    eps: Tensor
     LP_MIN = -1000.0
+    MAX_BATCH_SPIKES = 2**18
 
     def __init__(
         self,
@@ -2629,10 +2703,7 @@ class BaseMixtureModel(BModule):
         """Interface used by unit_distance_matrix."""
         raise NotImplementedError
 
-    def non_noise_log_proportion(self):
-        raise NotImplementedError
-
-    def score(self, data: DenseSpikeData, *, skip_noise: bool = False) -> Scores:
+    def unit_channel_coverage(self) -> Tensor:
         raise NotImplementedError
 
     def score_batch(
@@ -2640,15 +2711,69 @@ class BaseMixtureModel(BModule):
         batch: SpikeDataBatch,
         *,
         n_candidates: int,
+        fixed_responsibilities: Tensor | None = None,
+        skip_responsibility: bool = False,
+        skip_noise: bool = False,
+        scands: "SparseCandidates | None" = None,
         allow_blanks: bool = False,
         force_rank0: bool = False,
     ) -> Scores:
         raise NotImplementedError
 
-    def e_step(self, data, *, show_progress: bool = False, allow_blanks: bool = False):
+    def estep_stats_batch(
+        self,
+        batch: SpikeDataBatch,
+        scores: Scores,
+        *,
+        scands: "SparseCandidates | None" = None,
+        local_luts: "BatchLocalLUTs | None" = None,
+        allow_blanks: bool = False,
+    ) -> Any:
         raise NotImplementedError
 
-    def m_step(self, stats, *, skip_proportions: bool = False):
+    def m_step(
+        self,
+        stats,
+        *,
+        skip_proportions: bool = False,
+        active_units: Tensor | None = None,
+    ):
+        raise NotImplementedError
+
+    def fit_dense_blocks(
+        self,
+        *,
+        data: "ComponentBlockData",
+        responsibilities: Tensor,
+        total_log_proportions: Tensor,
+        noise_log_prop: Tensor | float = -torch.inf,
+        fix_responsibilities: bool | None = None,
+    ) -> "ComponentBlockFitResult":
+        raise NotImplementedError
+
+    def _empty_stats(self, *, skip_noise: bool) -> Any:
+        raise NotImplementedError
+
+    def unit_log_priors(self) -> Tensor:
+        raise NotImplementedError
+
+    def _block_batches(
+        self, data: "ComponentBlockData"
+    ) -> "list[tuple[SpikeDataBatch, SparseCandidates, BatchLocalLUTs]]":
+        raise NotImplementedError
+
+    def split_features(self, data: DenseSpikeData) -> tuple[Tensor, Tensor]:
+        raise NotImplementedError
+
+    def _unit_params(
+        self, unit_ids: Tensor
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
+        raise NotImplementedError
+
+    def _remap_unit_footprints_(self, old_unit_ids: Tensor):
+        pass
+
+    def _set_unit_footprint_(self, unit_ids: Tensor, footprint_masks: Tensor):
         raise NotImplementedError
 
     def update_lut(
@@ -2664,6 +2789,42 @@ class BaseMixtureModel(BModule):
         raise NotImplementedError
 
     # -- shared logic
+
+    def non_noise_log_proportion(self):
+        return self.b.log_proportions.logsumexp(dim=0)
+
+    def e_step(
+        self,
+        data: "TruncatedSpikeData | FullProposalDataView",
+        *,
+        show_progress: bool = False,
+        allow_blanks: bool = False,
+    ) -> EStepResult:
+        assert self.lut_params is not None
+        candidates = torch.empty(
+            (data.N, data.n_candidates), dtype=torch.long, device=data.device
+        )
+        stats = self._empty_stats(skip_noise=False)
+        elbo_sum = torch.zeros((), device=self.b.means.device, dtype=torch.double)
+        elbo_weight = torch.zeros_like(elbo_sum)
+        for batch in data.batches(show_progress=show_progress, desc="E"):
+            batch_scores = self.score_batch(
+                batch, n_candidates=data.n_candidates, allow_blanks=allow_blanks
+            )
+            batch_stats = self.estep_stats_batch(
+                batch, batch_scores, allow_blanks=allow_blanks
+            )
+            stats.combine(batch_stats, eps=self.eps)
+            _add_spike_elbos_(elbo_sum, batch_scores, batch.sample_weights)
+            if batch.sample_weights is None:
+                elbo_weight += batch.whitenedx.shape[0]
+            else:
+                elbo_weight += batch.sample_weights.sum()
+            candidates[batch.batch] = batch_scores.candidates
+        elbo_sum += self.unit_log_priors().sum()
+        return EStepResult(
+            candidates=candidates, stats=stats, elbo=elbo_sum / elbo_weight
+        )
 
     def em(
         self,
@@ -2863,10 +3024,1298 @@ class BaseMixtureModel(BModule):
 
         return d
 
+    def dense_em(
+        self,
+        data: ComponentBlockData,
+        responsibilities: Tensor,
+        *,
+        fix_responsibilities: bool | None = None,
+        debug: bool = False,
+    ) -> tuple[Tensor, np.ndarray]:
+        assert self.lut_params is not None
+        if fix_responsibilities is None:
+            fix_responsibilities = self.p.fix_responsibilities
+        if not fix_responsibilities:
+            responsibilities = responsibilities.clone()
+        assert responsibilities.shape == (data.N, data.max_block_units)
+        device = data.block_ids.device
+        block_elbos = []
+        j = -1
+        block_elbo_sums = torch.zeros(data.n_blocks, device=device, dtype=torch.double)
+        block_weights = data.block_weights()
+        block_weights = block_weights.where(block_weights > 0, 1.0)
+        unit_block_ids = data.unit_block_ids(self.n_units)
+        assert (unit_block_ids >= 0).all()
+        unit_block_ids_host = unit_block_ids.numpy(force=True)
+
+        # track active set, and stop converged guys early
+        active_blocks = np.ones(data.n_blocks, dtype=bool)
+        active_units = None
+        active_ixs = None
+        active_data = data
+        active_resp = responsibilities
+        batches = self._block_batches(active_data)
+
+        if self.p.robust_strategy == "huber":
+            mstep_weights_need_scores = True
+        elif self.p.robust_strategy == "none":
+            mstep_weights_need_scores = False
+        else:
+            panic(self.p.robust_strategy)
+
+        for j in range(self.p.em_iters):
+            check_elbo = j >= self.p.criterion_em_iters
+            if check_elbo:
+                block_elbo_sums.zero_()
+            stats = self._empty_stats(skip_noise=True)
+            for batch, scands, local_luts in batches:
+                bresp = active_resp[batch.batch]
+                if not fix_responsibilities or check_elbo or mstep_weights_need_scores:
+                    # compute log liks for convergence testing below
+                    batch_scores = self.score_batch(
+                        batch=batch,
+                        n_candidates=batch.candidates.shape[1],
+                        fixed_responsibilities=bresp,
+                        skip_responsibility=True,
+                        skip_noise=True,
+                        scands=scands,
+                    )
+                    if not fix_responsibilities:
+                        # e step. candidate order is fixed, so no topk needed.
+                        bresp = batch_scores.log_liks.softmax(dim=1)
+                        active_resp[batch.batch] = bresp
+                        batch_scores.responsibilities = bresp
+                else:
+                    # too soon to test convergence, no need for log liks
+                    batch_scores = Scores(
+                        log_liks=bresp,  # unused, just to fill the field.
+                        responsibilities=bresp,
+                        candidates=batch.candidates,
+                        duties=None,
+                    )
+                if check_elbo:
+                    _add_spike_elbos_(
+                        block_elbo_sums,
+                        batch_scores,
+                        batch.sample_weights,
+                        block_ids=active_data.block_ids[batch.batch],
+                    )
+                batch_stats = self.estep_stats_batch(
+                    batch=batch,
+                    scores=batch_scores,
+                    scands=scands,
+                    local_luts=local_luts,
+                )
+                stats.combine(batch_stats, eps=self.eps)
+            if check_elbo:
+                block_elbo_sums.index_add_(0, unit_block_ids, self.unit_log_priors())
+            self.m_step(stats, skip_proportions=True, active_units=active_units)
+            self.update_lut(self.lut)
+
+            if check_elbo:
+                block_elbo = block_elbo_sums.div(block_weights).cpu().numpy()
+                if block_elbos:
+                    block_elbo = np.where(active_blocks, block_elbo, block_elbos[-1])
+                assert np.isfinite(block_elbo).all()
+                block_elbos.append(block_elbo)
+            if len(block_elbos) >= 2:
+                converged = block_elbos[-1] - block_elbos[-2] < self.p.elbo_atol
+                if converged[active_blocks].any():
+                    active_blocks = np.logical_and(active_blocks, ~converged)
+                    if not active_blocks.any():
+                        break
+                    active_units = np.flatnonzero(active_blocks[unit_block_ids_host])
+                    active_units = torch.from_numpy(active_units).to(device)
+                    n_active_spikes = np.diff(active_data.block_indptr)[
+                        active_blocks
+                    ].sum()
+                    if n_active_spikes <= 0.75 * active_data.N:
+                        if not fix_responsibilities and active_ixs is not None:
+                            responsibilities[active_ixs] = active_resp
+                        active_data, kept = active_data.keep_blocks(active_blocks)
+                        active_ixs = kept if active_ixs is None else active_ixs[kept]
+                        active_resp = responsibilities[active_ixs]
+                        batches = self._block_batches(active_data)
+        if not fix_responsibilities and active_ixs is not None:
+            responsibilities[active_ixs] = active_resp
+
+        if block_elbos:
+            elbo_history = np.stack(block_elbos, axis=0)
+        else:
+            elbo_history = np.zeros((0, data.n_blocks))
+        if debug and block_elbos:
+            begend = elbo_history[-1] - elbo_history[0]
+            delbos = np.diff(elbo_history, axis=0)
+            smalldif = delbos.min(initial=0.0)
+            bigdiff = delbos.max(initial=0.0)
+            logger.dartsortdebug(
+                f"Fixed fit elbo end-start in [{begend.min():0.4f}, {begend.max():0.4f}] "
+                f"over {data.n_blocks} blocks and {j + 1} iterations, "
+                f"biggest and smallest diffs {bigdiff:0.4f} and {smalldif:0.4f}."
+            )
+
+        # Since responsibilities are fixed, it's possible (I think) for the
+        # support of the likelihoods to drift away slightly from the weights',
+        # and this can lead to slightly negative elbo changes. giving a little
+        # more leeway than in em() here for when to panic about it.
+        # in fact, I'm going to comment this assertion out, but leaving the
+        # comment here.
+        # assert (len(elbos) < 2) or (elbos[-1] > elbos[0] - 5e-2)
+
+        return responsibilities, elbo_history
+
+    def score(
+        self,
+        data: DenseSpikeData,
+        *,
+        skip_noise: bool = False,
+        skip_responsibility: bool = True,
+    ) -> Scores:
+        return self.score_blocks(
+            ComponentBlockData.single(data, self.unit_ids),
+            skip_noise=skip_noise,
+            skip_responsibility=skip_responsibility,
+        )
+
+    def score_blocks(
+        self,
+        data: ComponentBlockData,
+        *,
+        skip_noise: bool = False,
+        skip_responsibility: bool = True,
+    ) -> Scores:
+        scores = []
+        for batch, scands, _ in self._block_batches(data):
+            batch_scores = self.score_batch(
+                batch=batch,
+                n_candidates=batch.candidates.shape[1],
+                skip_responsibility=skip_responsibility,
+                skip_noise=skip_noise,
+                scands=scands,
+            )
+            scores.append(batch_scores)
+        return concatenate_scores(scores)
+
+    def propose_split(
+        self,
+        ctx: ModelSelectionContext,
+        group: Tensor,
+        *,
+        debug: bool = False,
+        keep_original_components: bool = False,
+    ) -> tuple[SplitCaseProposal | None, SplitCaseDebugInfo | None]:
+        single = group.numel() == 1
+        if single:
+            k = self.p.single_split_k
+        else:
+            k = self.p.split_k
+
+        # get dense train set slice in group
+        split_data = ctx.train_data.dense_slice_by_unit(
+            group,
+            gen=self.rg,
+            min_count=self.p.min_count,
+            labels=ctx.train_labels,
+            min_per_neighborhood=self.p.min_channel_count,
+        )
+        if split_data is None and debug:
+            return None, SplitCaseDebugInfo(bailed=True, bail_reason="count")
+        elif split_data is None:
+            return None, None
+
+        if keep_original_components:
+            ixs = split_data.indices
+            split_data_labels = ctx.train_labels.to(ixs.device)[ixs]
+        else:
+            split_data_labels = None
+
+        # kmeans on interp whitened feats
+        split_x, split_chans = self.split_features(split_data)
+        kmeans_responsibilities, kmeans_x, kmeans_chans = try_kmeans(
+            x=split_x,
+            channels=split_chans,
+            k=k,
+            gen=self.rg,
+            min_count=self.p.split_min_count,
+            n_kmeans_tries=self.p.kmeans_tries,
+            kmeans_beta=self.p.kmeans_beta,
+            n_kmeanspp_tries=self.p.kmeanspp_tries,
+            bail_at=int(single),
+            debug=debug,
+            force_labels=split_data_labels,
+            kmeanspp_metric=self.p.split_kmeanspp_metric,
+            scale_dist_args=self.p.scale_dist_args,
+        )
+        if kmeans_responsibilities is None and debug:
+            group_str = ",".join(map(str, group.tolist()))
+            logger.dartsortverbose(f"Split {group_str}: kmeans bailed.")
+            return None, SplitCaseDebugInfo(
+                bailed=True,
+                bail_reason="kmeans",
+                kmeans_x=kmeans_x,
+                split_data=split_data,
+                kmeans_chans=kmeans_chans,
+            )
+        elif kmeans_responsibilities is None:
+            return None, None
+        assert kmeans_responsibilities.shape[1] >= 1
+        if debug:
+            assert kmeans_x is not None
+        proposal = SplitCaseProposal(
+            group=group,
+            train_indices=split_data.indices,
+            kmeans_responsibilities=kmeans_responsibilities,
+            kmeans_x=kmeans_x,
+            kmeans_chans=kmeans_chans,
+        )
+        return proposal, None
+
+    def check_splits(
+        self,
+        ctx: ModelSelectionContext,
+        proposals: list[SplitCaseProposal],
+        *,
+        debug: bool = False,
+        fix_responsibilities: bool | None = None,
+    ) -> list[tuple[SplitCaseResult, SplitCaseDebugInfo | None]]:
+        if not proposals:
+            return []
+        if debug:
+            assert len(proposals) == 1
+        results: list[SplitCaseResult] = [None] * len(proposals)
+        debug_infos: list[SplitCaseDebugInfo | None] = [None] * len(proposals)
+
+        # initialize dense model with fixed resps
+        n_kmeans_units = [p.kmeans_responsibilities.shape[1] for p in proposals]
+        max_block_units = max(n_kmeans_units)
+        split_fit = self.fit_dense_blocks(
+            data=ComponentBlockData.from_block_sizes(
+                ctx.train_data.dense_slice(
+                    torch.concatenate([p.train_indices for p in proposals])
+                ),
+                [p.train_indices.numel() for p in proposals],
+                contiguous_block_unit_ids(torch.tensor(n_kmeans_units)),
+            ),
+            responsibilities=torch.concatenate(
+                [
+                    F.pad(p.kmeans_responsibilities, (0, max_block_units - n))
+                    for p, n in zip(proposals, n_kmeans_units, strict=True)
+                ]
+            ),
+            total_log_proportions=torch.stack(
+                [self.b.log_proportions[p.group].logsumexp(dim=0) for p in proposals]
+            ),
+            noise_log_prop=self.b.noise_log_prop,
+            fix_responsibilities=fix_responsibilities,
+        )
+        split_model = split_fit.model
+        n_split_units = (split_fit.data.block_unit_ids >= 0).sum(dim=1).tolist()
+        if debug:
+            kmeans_x = proposals[0].kmeans_x
+            assert kmeans_x is not None
+            debug_infos[0] = SplitCaseDebugInfo(
+                split_model=split_model,
+                kmeans_x=kmeans_x[split_fit.kept_mask],
+                kmeans_chans=proposals[0].kmeans_chans,
+                kmeans_responsibilities=split_fit.responsibilities,
+                split_data=split_fit.data.data,
+            )
+
+        # if we start and end with 1, bail. if not single, then who knows what happened,
+        # let's accept it as long as the improvement was good (below).
+        survivors = []
+        for j, proposal in enumerate(proposals):
+            if proposal.group.numel() > 1 or n_split_units[j] > 1:
+                survivors.append(j)
+            elif debug:
+                dinfo_j = debug_infos[j]
+                assert dinfo_j is not None
+                group_str = ",".join(map(str, proposal.group.tolist()))
+                logger.dartsortverbose(
+                    f"Split {group_str}: only {n_split_units[j]} of {n_kmeans_units[j]} sub-units."
+                )
+                debug_infos[j] = replace(dinfo_j, bailed=True, bail_reason="fit")
+        if not survivors:
+            return list(zip(results, debug_infos, strict=True))
+        full_train, survivor_ixs = split_fit.data.select_blocks(survivors)
+        split_responsibilities = split_fit.responsibilities[survivor_ixs]
+        full_train_scores = split_model.score_blocks(full_train)
+        distances = split_model.unit_distance_matrix()
+
+        # see if that dog hunts
+        merge_proposals = []
+        eval_indices = []
+        for b, j in enumerate(survivors):
+            in_block = full_train.block_slice(b)
+            if ctx.eval_data is None:
+                assert ctx.eval_scores.log_liks.shape[0] == ctx.train_data.N
+                cur_scores = ctx.eval_scores.slice(full_train.data.indices[in_block])
+            else:
+                split_eval_data = ctx.eval_data.dense_slice_by_unit(
+                    proposals[j].group, gen=self.rg, labels=ctx.eval_labels
+                )
+                assert split_eval_data is not None
+                assert ctx.eval_scores.log_liks.shape[0] == ctx.eval_data.N
+                eval_indices.append(split_eval_data.indices)
+                cur_scores = ctx.eval_scores.slice(split_eval_data.indices)
+            units = full_train.block_unit_ids[b, : n_split_units[j]]
+            merge_proposals.append(
+                MergeProposal(
+                    group=proposals[j].group,
+                    block=b,
+                    pair_mask=distances[units][:, units] <= self.p.split_max_distance,
+                    responsibilities=split_responsibilities[
+                        in_block, : n_split_units[j]
+                    ],
+                    cur_scores=cur_scores,
+                    use_cl_alpha=True,
+                )
+            )
+        if ctx.eval_data is None:
+            full_eval = None
+        else:
+            full_eval = ComponentBlockData.from_block_sizes(
+                ctx.eval_data.dense_slice(torch.concatenate(eval_indices)),
+                [ixs.numel() for ixs in eval_indices],
+                full_train.block_unit_ids,
+            )
+        merge_results = brute_merge(
+            full_model=split_model,
+            full_train=full_train,
+            full_eval=full_eval,
+            full_train_scores=full_train_scores,
+            proposals=merge_proposals,
+            debug=debug,
+        )
+
+        for b, j in enumerate(survivors):
+            group = proposals[j].group
+            merge_res = merge_results[b]
+            single = group.numel() == 1
+            if debug or logger.isEnabledFor(DARTSORTVERBOSE):
+                group_str = ",".join(map(str, group.tolist()))
+            else:
+                group_str = ""
+            if debug:
+                debug_infos[j] = replace(debug_infos[j], merge_res=merge_res)  # ty: ignore[invalid-argument-type]
+
+            # same as above policy in "single" case
+            if single and merge_res is not None and merge_res.grouping.n_groups <= 1:
+                if debug:
+                    logger.dartsortdebug(
+                        f"Split {group_str}: merged all {n_split_units[j]} split sub-units."
+                    )
+                    debug_infos[j] = replace(
+                        debug_infos[j],  # ty: ignore[invalid-argument-type]
+                        bailed=True,
+                        bail_reason="merge <= 1 groups",
+                    )
+                continue
+
+            # reject bad proposals
+            if merge_res is not None and merge_res.improvement <= 0.0:
+                if debug:
+                    logger.dartsortdebug(
+                        f"Split {group_str}: mini-merge improvement {merge_res.improvement:0.3f} too small."
+                    )
+                    debug_infos[j] = replace(
+                        debug_infos[j],  # ty: ignore[invalid-argument-type]
+                        bailed=True,
+                        bail_reason=f"improvement {merge_res.improvement:0.3f}",
+                    )
+                continue
+
+            # handle edge case when merge_res is none. this could arise when there are no
+            # allowed partitions, so handle that first.
+            pair_mask = merge_proposals[b].pair_mask
+            assert pair_mask is not None
+            no_allowed_partitions = not pair_mask.clone().fill_diagonal_(False).any()
+            if no_allowed_partitions:
+                assert merge_res is None
+                # units are too separated to merge. just assign by scoring.
+                in_block = full_train.block_slice(b)
+                units = full_train.block_unit_ids[b, : n_split_units[j]]
+                train_labels = full_train_scores.log_liks[in_block, : units.numel()]
+                train_labels = train_labels.argmax(dim=1)
+                train_indices = full_train.data.indices[in_block]
+                n_split = units.numel()
+                means, bases, footprint_masks = split_model._unit_params(units)
+                sub_proportions = split_model.b.log_proportions[units].softmax(dim=0)
+            elif merge_res is None:
+                if debug:
+                    logger.dartsortdebug(
+                        f"Split {group_str}: no split, merge failed with allowed partitions."
+                    )
+                    debug_infos[j] = replace(
+                        debug_infos[j],  # ty: ignore[invalid-argument-type]
+                        bailed=True,
+                        bail_reason="merge_fail",
+                    )
+                continue
+            else:
+                train_labels = merge_res.train_assignments
+                train_indices = merge_res.train_indices
+
+                # handle -1s in group ids: requires flattening the train_assignments
+                gids = merge_res.grouping.group_ids
+                gkeep = (gids >= 0).logical_and_(
+                    (train_labels == gids.unsqueeze(1)).any(1)
+                )
+                (gkeep,) = gkeep.nonzero(as_tuple=True)
+                unflat_group_ids = gids[gkeep].unique()
+                flatspace = gids.new_full(
+                    (merge_res.grouping.n_groups_before_demolish,), -1
+                )
+                flat_group_ids = torch.arange(
+                    unflat_group_ids.numel(), device=gids.device
+                )
+                flatspace[unflat_group_ids] = flat_group_ids
+                if pnoid:
+                    assert torch.isin(train_labels, unflat_group_ids).all()
+                train_labels = flatspace[train_labels]
+                if pnoid:
+                    assert (train_labels >= 0).all()
+
+                n_split = unflat_group_ids.numel()
+                means = merge_res.means[unflat_group_ids]
+                if merge_res.bases is not None:
+                    bases = merge_res.bases[unflat_group_ids]
+                else:
+                    bases = None
+                if merge_res.footprint_masks is not None:
+                    footprint_masks = merge_res.footprint_masks[unflat_group_ids]
+                else:
+                    footprint_masks = None
+                sub_proportions = merge_res.sub_proportions[unflat_group_ids]
+                sub_proportions /= sub_proportions.sum()
+                if pnoid:
+                    assert (sub_proportions > 0).all()
+                    _psum = sub_proportions.sum()
+                    _assert_propclose(_psum, torch.ones_like(_psum))
+                    assert train_labels.max() == n_split - 1
+
+            if logger.isEnabledFor(DARTSORTVERBOSE):
+                _l, _c = train_labels.unique(return_counts=True)
+                imp = None if merge_res is None else merge_res.improvement
+                if imp and imp > 0 and n_split != 1:
+                    logger.dartsortverbose(
+                        f"Split {group_str}: {n_split} parts with improvement {imp}, "
+                        f"assigned to {_l.tolist()} with counts {_c.tolist()}."
+                    )
+            if pnoid:
+                _lp = sub_proportions.sum()
+                assert sub_proportions.shape == (n_split,)
+                _assert_propclose(_lp, torch.ones_like(_lp))
+
+            results[j] = SuccessfulSplitCaseResult(
+                unit_ids=group,
+                n_split=n_split,
+                train_indices=train_indices,
+                train_assignments=train_labels,
+                means=means,
+                bases=bases,
+                footprint_masks=footprint_masks,
+                sub_proportions=sub_proportions,
+            )
+        return list(zip(results, debug_infos, strict=True))
+
+    def propose_and_check_splits(
+        self, ctx: ModelSelectionContext, groups: Iterable[Tensor]
+    ) -> Iterator[SplitCaseResult]:
+        proposals = []
+        n_spikes = 0
+        for group in groups:
+            proposal, _ = self.propose_split(ctx, group)
+            if proposal is None:
+                continue
+            proposals.append(proposal)
+            n_spikes += proposal.train_indices.numel()
+            if n_spikes >= self.MAX_BATCH_SPIKES:
+                for split_res, _ in self.check_splits(ctx, proposals):
+                    yield split_res
+                proposals = []
+                n_spikes = 0
+        for split_res, _ in self.check_splits(ctx, proposals):
+            yield split_res
+
+    def split(
+        self,
+        ctx: ModelSelectionContext,
+        *,
+        show_progress: bool = True,
+        friend_distance: float | None = None,
+        _stop_after: int | None = None,
+        _dry_run: bool = False,
+    ) -> SplitResult:
+        if friend_distance is None:
+            friend_distance = self.p.split_friend_distance
+        split_groups = self.group_units_by_distance(
+            distance=friend_distance,
+            max_group_size=max(1, self.p.split_k - 1),
+        )
+        if _stop_after:
+            split_groups = [
+                sg for _, sg in zip(range(_stop_after), split_groups, strict=False)
+            ]
+        if show_progress:
+            split_groups = progbar(split_groups, desc="Split", smoothing=0.0)
+
+        split_results = self.propose_and_check_splits(ctx, split_groups)
+        split_result = self._apply_splits(
+            split_results,
+            train_data=ctx.train_data,
+            _early_stop=bool(_stop_after),
+            _dry_run=_dry_run,
+        )
+
+        # split generates a lot of weird small buffers
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        return split_result
+
+    def group_units_by_distance(
+        self, distance: float, max_group_size: int
+    ) -> Iterable[Tensor]:
+        if not distance:
+            return self.unit_ids[:, None]
+        distances = self.unit_distance_matrix()
+        # restrict my merge such that units which don't overlap at all aren't
+        # considered. to trim search, but also because bad solutions can
+        # occur in that case. this is by channel coverage.
+        coverage = self.unit_channel_coverage().float()
+        n_covered = coverage.sum(dim=1)
+        overlap = coverage @ coverage.T
+        overlap /= torch.minimum(n_covered[:, None], n_covered[None, :]).clamp(min=1.0)
+        distances.masked_fill_(overlap < self.p.distance_min_count_overlap, torch.inf)
+        distances.diagonal().zero_()
+        return tree_groups(
+            distances, max_group_size=max_group_size, max_distance=distance
+        )
+
+    def propose_and_check_merges(
+        self,
+        ctx: ModelSelectionContext,
+        groups: Iterable[tuple[Tensor, Tensor | None]],
+        *,
+        debug: bool = False,
+    ) -> Iterator[tuple[Tensor, GroupMergeResult]]:
+        proposals = []
+        train_indices = []
+        eval_indices = []
+        n_spikes = 0
+        for group, pair_mask in groups:
+            assert group.numel() <= self.p.max_group_size
+            group_train_data = ctx.train_data.dense_slice_by_unit(
+                group,
+                gen=self.rg,
+                labels=ctx.train_labels,
+                min_per_unit=self.p.min_count,
+            )
+            assert group_train_data is not None
+            train_indices.append(group_train_data.indices)
+            if ctx.eval_data is None:
+                assert ctx.eval_scores.log_liks.shape[0] == ctx.train_data.N
+                cur_scores = ctx.eval_scores.slice(group_train_data.indices)
+            else:
+                group_eval_data = ctx.eval_data.dense_slice_by_unit(
+                    group, gen=self.rg, labels=ctx.eval_labels
+                )
+                assert group_eval_data is not None
+                assert ctx.eval_scores.log_liks.shape[0] == ctx.eval_data.N
+                eval_indices.append(group_eval_data.indices)
+                cur_scores = ctx.eval_scores.slice(group_eval_data.indices)
+            proposals.append(
+                MergeProposal(
+                    group=group,
+                    block=len(proposals),
+                    pair_mask=pair_mask,
+                    responsibilities=None,
+                    cur_scores=cur_scores,
+                    use_cl_alpha=not self.p.cl_split_only,
+                )
+            )
+            n_spikes += group_train_data.N
+            if n_spikes >= self.MAX_BATCH_SPIKES:
+                yield from self.check_merges(
+                    ctx, proposals, train_indices, eval_indices, debug=debug
+                )
+                proposals = []
+                train_indices = []
+                eval_indices = []
+                n_spikes = 0
+        yield from self.check_merges(
+            ctx, proposals, train_indices, eval_indices, debug=debug
+        )
+
+    def check_merges(
+        self,
+        ctx: ModelSelectionContext,
+        proposals: list[MergeProposal],
+        train_indices: list[Tensor],
+        eval_indices: list[Tensor],
+        *,
+        debug: bool = False,
+    ) -> list[tuple[Tensor, GroupMergeResult]]:
+        if not proposals:
+            return []
+        block_unit_ids = torch.nn.utils.rnn.pad_sequence(
+            [torch.as_tensor(p.group, device=ctx.train_data.device) for p in proposals],
+            batch_first=True,
+            padding_value=-1,
+        )
+        full_train = ComponentBlockData.from_block_sizes(
+            ctx.train_data.dense_slice(torch.concatenate(train_indices)),
+            [ixs.numel() for ixs in train_indices],
+            block_unit_ids,
+        )
+        if ctx.eval_data is None:
+            full_eval = None
+        else:
+            full_eval = ComponentBlockData.from_block_sizes(
+                ctx.eval_data.dense_slice(torch.concatenate(eval_indices)),
+                [ixs.numel() for ixs in eval_indices],
+                block_unit_ids,
+            )
+        group_results = brute_merge(
+            full_model=self,
+            full_train=full_train,
+            full_eval=full_eval,
+            full_train_scores=self.score_blocks(full_train),
+            proposals=proposals,
+            debug=debug,
+        )
+        return [(p.group, res) for p, res in zip(proposals, group_results, strict=True)]
+
+    def merge(
+        self,
+        ctx: ModelSelectionContext,
+        *,
+        pair_mask: Tensor | None = None,
+        show_progress: bool = True,
+    ) -> UnitRemapping:
+        """Break into subgroups and merge those. This will also modify data objects."""
+        result_map = UnitRemapping.identity(self.n_units)
+        any_merged = False
+
+        # this is a good opportunity to discard dead units
+        result_map.mapping[lut_blank_units(self.lut)] = -1
+
+        groups = self.group_units_by_distance(
+            distance=self.p.merge_max_distance, max_group_size=self.p.max_group_size
+        )
+        groups = [g for g in groups if g.numel() > 1]
+
+        if show_progress:
+            groups = progbar(groups, desc="Merge", smoothing=0.0)
+        if pair_mask is None:
+            groups_and_masks = ((group, None) for group in groups)
+        else:
+            groups_and_masks = (
+                (group, pair_mask[group[:, None], group[None, :]]) for group in groups
+            )
+
+        for group, group_res in self.propose_and_check_merges(ctx, groups_and_masks):
+            # no-merge cases
+            if group_res is None:
+                continue
+            if group_res.improvement <= 0:
+                continue
+            if group_res.grouping.n_groups == group.numel():
+                continue
+            if logger.isEnabledFor(DARTSORTVERBOSE):
+                logger.dartsortverbose(
+                    "Group %s best partition %s had improvement %s.",
+                    group.tolist(),
+                    group_res.grouping.group_ids.tolist(),
+                    group_res.improvement,
+                )
+            any_merged = True
+
+            group_ids = group_res.grouping.group_ids.cpu()
+            groups_full = group_ids.unique()
+            groups_kept = groups_full[groups_full >= 0]
+            assert groups_kept.numel() == group_res.grouping.n_groups
+
+            # log(new_props) = props[group].sum() * sub_props)
+            group_log_prop = self.b.log_proportions[group].logsumexp(dim=0)
+            new_log_props = group_res.sub_proportions.log().add_(group_log_prop)
+            new_log_props = new_log_props.clamp_(min=self.LP_MIN)
+            if pnoid and not new_log_props[groups_kept].isfinite().all():
+                raise AssertionError(
+                    f"Non-finite log proportions in merge of group {group.tolist()} "
+                    f"with partition {group_ids.tolist()}: {new_log_props=}, "
+                    f"{group_res.sub_proportions=}, {group_log_prop=}."
+                )
+
+            # demolish case. throw these away.
+            ids_discard = group[group_ids == -1]
+            result_map.mapping[ids_discard] = -1
+            self.b.log_proportions[ids_discard] = -torch.inf
+            self.b.means[ids_discard] = torch.nan
+            if self.signal_rank:
+                self.b.bases[ids_discard] = torch.nan
+
+            for g in groups_kept:
+                ids_in_group = group[group_ids == g]
+
+                # else, move component to first id in group and throw rest away
+                first = ids_in_group[0]
+                rest = ids_in_group[1:]
+                if pnoid:
+                    assert first == ids_in_group.min()
+
+                # first retains id (for now, cleanup below remaps to flat)
+                result_map.mapping[ids_in_group] = first
+
+                # first gets the parameter update
+                self.b.log_proportions[first] = new_log_props[g]
+                self.b.means[first] = group_res.means[g]
+                if self.signal_rank:
+                    assert group_res.bases is not None
+                    self.b.bases[first] = group_res.bases[g]
+                if group_res.footprint_masks is not None:
+                    self._set_unit_footprint_(
+                        first[None], group_res.footprint_masks[g][None]
+                    )
+
+                # rest are poisoned
+                self.b.log_proportions[rest] = -torch.inf
+                self.b.means[rest] = torch.nan
+                if self.signal_rank:
+                    self.b.bases[rest] = torch.nan
+            if pnoid:
+                _assert_propclose(
+                    self.b.log_proportions[group].logsumexp(dim=0), group_log_prop
+                )
+
+        # possible early exit
+        noop = result_map.is_identity()
+        if any_merged:
+            assert not noop
+        if noop:
+            return result_map
+
+        # fix up my parameters, update the datasets, and update the lut
+        flat_map = self.cleanup(result_map)
+        distances = self.unit_distance_matrix()
+        if pnoid:
+            assert not distances.isnan().any()
+        lut, n_new = ctx.train_data.remap(remapping=flat_map, distances=distances)
+        assert lut is not None
+        assert not n_new
+        self.update_lut(lut)
+        assert self.lut_params is not None
+        self._check_logprop()
+        self.lut_params.check()
+
+        # merge generates a lot of weird small buffers
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        return flat_map
+
+    def demolish(
+        self,
+        *,
+        train_data: TruncatedSpikeData,
+        val_data: TruncatedSpikeData,
+        show_progress: bool = True,
+        allow_uncovered: bool = False,
+        _stop_after: int | None = None,
+    ) -> UnitRemapping:
+        """Destroy units with bad generalization."""
+        # score train and validation sets, determine unit responsibilities in both
+        train_scores = self.soft_assign(
+            data=train_data, needs_bootstrap=False, full_proposal_view=True
+        )
+        val_scores = self.soft_assign(
+            data=val_data, needs_bootstrap=False, full_proposal_view=True
+        )
+        mean_train_resp = mean_responsibilities(
+            scores=train_scores, n_units=self.n_units, weights=train_data.sample_weights
+        )
+        mean_val_resp = mean_responsibilities(
+            scores=val_scores, n_units=self.n_units, weights=val_data.sample_weights
+        )
+        val_row_crit = proportion_adjusted_row_criterion(
+            log_liks=val_scores.log_liks,
+            candidates=val_scores.candidates,
+            orig_log_props=self.b.log_proportions,
+            new_log_props=demolition_log_proportions(
+                mean_train_resp, self.b.noise_log_prop, self.n_units
+            ),
+            cl_alpha=self.p.demolish_cl_alpha,
+        )
+
+        # checking this invariant at the top
+        assert self.b.log_proportions.isfinite().all()
+
+        # units in groups may care about demolition of their neighbors, so work in groups
+        groups = self.group_units_by_distance(
+            distance=self.p.merge_max_distance, max_group_size=self.p.max_group_size
+        )
+        if show_progress:
+            groups = progbar(groups, desc="Demolish", smoothing=0.0)
+        demolished = torch.zeros_like(self.unit_ids, dtype=torch.bool)
+        for j, group in enumerate(groups):
+            group_res = evaluate_group_demolitions(
+                mm=self,
+                group=group,
+                mean_train_resp=mean_train_resp,
+                mean_eval_resp=mean_val_resp,
+                train_scores=train_scores,
+                eval_scores=val_scores,
+                eval_row_crit=val_row_crit,
+                train_data=train_data,
+                eval_data=val_data,
+            )
+            if _stop_after and j > _stop_after:
+                # for profiling
+                return cast(UnitRemapping, None)
+            if group_res.improvement <= 0:
+                continue
+            assert group_res.demolished is not None
+            group_demolished = group_res.demolished.cpu()
+            if not group_demolished.any():
+                continue
+            demolish_ids = group[group_demolished]
+            if logger.isEnabledFor(DARTSORTVERBOSE):
+                logger.dartsortverbose(
+                    "Demolish %s (in group %s) with improvement=%s.",
+                    demolish_ids.tolist(),
+                    group.tolist(),
+                    group_res.improvement,
+                )
+            demolished[demolish_ids] = True
+
+        # apply demolition to mixture model and train data
+        # update log proportions and LUT
+        res = self.destroy_units(
+            unit_ids=self.unit_ids[demolished],
+            train_data=train_data,
+            train_scores=train_scores,
+            allow_uncovered=allow_uncovered,
+        )
+        assert self.lut_params is not None
+        self.lut_params.check()
+        return res
+
+    def reset_noise_log_prop(self):
+        tmp = self.b.log_proportions.new_empty((self.n_units + 1,))
+        tmp[: self.n_units] = self.b.log_proportions
+        tmp[-1] = tmp[: self.n_units].logsumexp(dim=0) - torch.log(
+            torch.tensor(float(self.n_units))
+        )
+        tmp = F.log_softmax(tmp, dim=0)
+        self.b.log_proportions.copy_(tmp[: self.n_units])
+        self.b.noise_log_prop.copy_(tmp[-1])
+
+    def destroy_units(
+        self,
+        unit_ids: Tensor,
+        *,
+        train_data: TruncatedSpikeData,
+        train_scores: Scores,
+        full_proposal_view: bool = True,
+        allow_uncovered: bool = False,
+    ) -> UnitRemapping:
+        """Remove components from the mixture and reallocate their log proportions
+
+        Log proportions are reallocated by removing unit_ids' responsiblities
+        for train spikes, re-normalizing, then comparing the means of those
+        responsibilities to the original means.
+        """
+        # determine mean responsibilities before and after removing units
+        orig_prop = mean_responsibilities(
+            train_scores, n_units=self.n_units, weights=train_data.sample_weights
+        )
+        destroy_scores = remove_units_from_scores(train_scores, unit_ids)
+        new_prop = mean_responsibilities(
+            destroy_scores, n_units=self.n_units, weights=train_data.sample_weights
+        )
+        assert orig_prop.shape == new_prop.shape == (self.n_units + 1,)
+
+        # this op won't change noise log prop, so remove that factor
+        orig_prop = orig_prop[: self.n_units]
+        orig_prop /= orig_prop.sum()
+        new_prop = new_prop[: self.n_units]
+        new_prop /= new_prop.sum()
+
+        # check some conditions hold
+        assert torch.all(new_prop[unit_ids] == 0)
+        rest_mask = torch.isin(self.unit_ids, unit_ids.to(self.unit_ids)).logical_not_()
+        rest_ids = self.unit_ids[rest_mask]
+        new_rest_prop = new_prop[rest_ids]
+        old_rest_prop = orig_prop[rest_ids]
+        assert torch.all(new_rest_prop >= old_rest_prop - 1e-7)
+        assert new_rest_prop.isfinite().all()
+
+        # new proportions will have -inf for unit_ids, normalized for rest
+        new_lp = torch.full_like(new_prop, -torch.inf)
+        new_lp[rest_ids] = new_rest_prop.log().clamp(min=TruncatedMixtureModel.LP_MIN)
+        new_lp = new_lp.log_softmax(dim=0)
+
+        # correctly normalize
+        non_noise_lp = torch.log1p(-self.b.noise_log_prop.exp())
+        new_lp += non_noise_lp
+
+        # apply update
+        self.b.log_proportions[:] = new_lp.to(self.b.log_proportions)
+        self.b.log_proportions.clamp_(min=self.LP_MIN)
+        self._check_logprop()
+
+        # now, having done this, re-score train data and do a candidate update
+        # this gives train_data the opportunity to push new units into the top
+        # slot instead of having -1s. if those were -1s, some neighborhoods could
+        # have no top candidates, leading to a crash in update() called in remap()
+        _ = self.soft_assign(
+            data=train_data,
+            full_proposal_view=full_proposal_view,
+            needs_bootstrap=False,
+        )
+
+        # discard the units and notify train data
+        remap = UnitRemapping.discard_mapping(self.n_units, unit_ids)
+        self.cleanup(remap)
+        lut, n_new = train_data.remap(
+            remapping=remap,
+            distances=None if allow_uncovered else self.unit_distance_matrix(),
+            allow_uncovered=allow_uncovered,
+        )
+        assert lut is not None
+        if allow_uncovered:
+            assert not n_new
+        if n_new:
+            self.add_new_blank_units(n_new)
+        self.update_lut(lut, no_parameter_changes=not n_new)
+
+        return remap
+
+    def cleanup(self, remapping: UnitRemapping) -> UnitRemapping:
+        """
+        The returned mapping still has the same number of elements as the input
+        (which is the original number of units), but this function flattens the
+        space of positive ids.
+
+        So, all entries of remapping which map to the same id will now map to the
+        same flattened ID.
+
+        This function also cleans up parameters. The new unit count will be
+        the number of unique positive mapping targets of remapping. The parameters
+        in each resulting unit will be taken from the first appearance of each
+        remapped ID.
+        """
+        # torch doesn't have return_index
+        uniq_remapped_ids, uniq_first_inds = np.unique(
+            remapping.mapping.cpu(),
+            return_index=True,
+            return_inverse=False,
+            return_counts=False,
+        )
+        uniq_remapped_ids = torch.from_numpy(uniq_remapped_ids)
+        uniq_first_inds = torch.from_numpy(uniq_first_inds)
+        assert uniq_first_inds.shape == uniq_remapped_ids.shape
+        uniq_first_inds = uniq_first_inds[uniq_remapped_ids >= 0]
+        uniq_remapped_ids = uniq_remapped_ids[uniq_remapped_ids >= 0]
+
+        # figure out flat mapping this is filled out in the for loop
+        # (could probably use the unique inverse if you had your thinking cap on)
+        new_n_units = uniq_remapped_ids.numel()
+        new_ids = torch.arange(new_n_units)
+        new_remapping = UnitRemapping(mapping=torch.full_like(remapping.mapping, -1))
+
+        # check invariant below holds at the top, else can't guarantee it below
+        assert self.b.log_proportions[uniq_first_inds].isfinite().all()
+
+        # poison discarded units
+        (discard,) = (remapping.mapping.cpu() == -1).nonzero(as_tuple=True)
+        self.b.log_proportions[discard] = -torch.inf
+        self.b.means[discard] = torch.nan
+        if self.signal_rank:
+            self.b.bases[discard] = torch.nan
+        assert self.b.log_proportions[uniq_first_inds].isfinite().all()
+
+        # rearrange parameters and delete parameters for destroyed units
+        if (uniq_first_inds >= new_ids).all():
+            # since we read later indices than are being written, in place is fine
+            _assert_sameids(uniq_first_inds.sort().values, uniq_first_inds)
+            _assert_sameids(new_ids, torch.arange(new_n_units))
+            old_id = new_id = -1
+            for old_id, new_id in zip(uniq_first_inds, new_ids, strict=True):
+                assert old_id >= new_id
+                new_remapping.mapping[remapping.mapping == old_id] = new_id
+                if old_id == new_id:
+                    continue
+
+                self.b.means[new_id] = self.b.means[old_id]
+                self.b.log_proportions[new_id] = self.b.log_proportions[old_id]
+                if self.signal_rank:
+                    self.b.bases[new_id] = self.b.bases[old_id]
+
+                self.b.means[old_id] = torch.nan
+                self.b.log_proportions[old_id] = -torch.inf
+                if self.signal_rank:
+                    self.b.bases[old_id] = torch.nan
+            assert new_id == new_n_units - 1 <= old_id
+        else:
+            # this case is really only hit in testing. i'm asserting that this is
+            # a permutation, because that's all i've got implemented
+            # new_ids is sorted, uniq_first_inds not
+            _assert_sameids(uniq_first_inds.sort().values, new_ids)
+            _assert_sameids(new_ids, uniq_remapped_ids)
+            new_remapping.mapping.copy_(remapping.mapping)
+            self.b.means[new_ids] = self.b.means[uniq_first_inds]
+            self.b.log_proportions[new_ids] = self.b.log_proportions[uniq_first_inds]
+            if self.signal_rank:
+                self.b.bases[new_ids] = self.b.bases[uniq_first_inds]
+            self.b.log_proportions[new_n_units:] = -torch.inf
+
+        # double check to fix up log props. should exp-sum to 1-noiseprop
+        logsum = self.b.log_proportions.logsumexp(dim=0)
+        targsum = torch.log(1.0 - self.b.noise_log_prop.exp())
+        _assert_propclose(logsum, targsum)
+        self.b.log_proportions.add_(targsum - logsum)
+        assert self.b.log_proportions[:new_n_units].isfinite().all()
+        assert self.b.log_proportions[new_n_units:].isneginf().all()
+        logger.dartsortdebug("Cleanup %s -> %s.", self.n_units, new_n_units)
+
+        self.n_units = new_n_units
+        self.unit_ids = new_ids
+        self.b.means.resize_(new_n_units, *self.b.means.shape[1:])
+        self.b.log_proportions.resize_(new_n_units, *self.b.log_proportions.shape[1:])
+        if self.signal_rank:
+            self.b.bases.resize_(new_n_units, *self.b.bases.shape[1:])
+        self._remap_unit_footprints_(uniq_first_inds)
+
+        # final checks (historically easy for me to get this remapping stuff wrong)
+        self._check_logprop()
+        assert self.b.means[:, 0].isfinite().all()
+        if self.signal_rank:
+            assert self.b.bases[:, 0, 0].isfinite().all()
+
+        return new_remapping
+
+    def add_new_blank_units(self, n_new: int):
+        if not n_new:
+            return
+        new_n_units = self.n_units + n_new
+        self.b.means.resize_(new_n_units, *self.b.means.shape[1:])
+        self.b.log_proportions.resize_(new_n_units, *self.b.log_proportions.shape[1:])
+        self.b.means[self.n_units :].zero_()
+        self.b.log_proportions[self.n_units :].fill_(self.LP_MIN)
+        if self.signal_rank:
+            self.b.bases.resize_(new_n_units, *self.b.bases.shape[1:])
+            self.b.bases[self.n_units :].zero_()
+        self._remap_unit_footprints_(
+            F.pad(torch.arange(self.n_units), (0, n_new), value=-1)
+        )
+        self.n_units = new_n_units
+        self.unit_ids = torch.arange(new_n_units)
+
+    def _apply_splits(
+        self,
+        unit_splits: Iterable[SplitCaseResult],
+        train_data: TruncatedSpikeData,
+        *,
+        _early_stop: bool = False,
+        _dry_run: bool = False,
+    ):
+        assert train_data.candidates is not None
+        cur_train_labels = train_data.candidates[:, 0]
+        train_labels = torch.full_like(cur_train_labels, -1)
+        train_candidate_mask = torch.zeros_like(train_labels, dtype=torch.bool)
+        train_labels_mask = torch.zeros_like(train_labels, dtype=torch.bool)
+
+        n_new_units = 0
+        n_shrink = 0
+        new_means = []
+        new_log_props = []
+        new_bases = []
+        new_footprint_masks = []
+        cur_max_label = self.n_units - 1
+        invalidated_ids = []
+        updated_ids = []
+        updated_footprint_masks = []
+
+        new_logprop = torch.asarray(
+            self.b.log_proportions, copy=True, dtype=torch.double
+        )
+
+        for res in unit_splits:
+            if res is None or _dry_run:
+                continue
+
+            unit_ids = res.unit_ids.tolist()
+            n_group = len(unit_ids)
+
+            # which candidates need updating? which labels change directly from this split?
+            cur_cands_changed = torch.isin(
+                cur_train_labels, res.unit_ids.to(cur_train_labels)
+            )
+            train_candidate_mask.logical_or_(cur_cands_changed)
+            train_labels_mask[res.train_indices] = True
+
+            # assign labels within the group; split ids 0 through groupsize-1 get orig ids
+            for j, unit_id in enumerate(res.unit_ids):
+                for_j = res.train_assignments == j
+                train_labels[res.train_indices[for_j]] = unit_id
+
+            # handle case where unit count decreases
+            new_group_count = min(res.n_split, n_group)
+            cur_out_ids = res.unit_ids[:new_group_count]
+            nogrowth = res.n_split <= n_group
+            if nogrowth:
+                # note: train_labels already has -1s for these guys. still, need to invalidate
+                # params, return log proportion, etc. let's mark these as invalid and throw them
+                # away with a rotate later.
+                group_invalidated_ids = unit_ids[new_group_count:]
+                invalidated_ids.extend(group_invalidated_ids)
+                n_shrink += n_group - res.n_split
+            else:
+                # making new ids. start them at 0, offset by K.
+                (for_other,) = (res.train_assignments >= n_group).nonzero(as_tuple=True)
+                assert for_other.numel() > 0
+                other_labels = res.train_assignments[for_other]
+                other_labels -= other_labels.amin()
+                other_labels.add_(cur_max_label + 1)
+                train_labels[res.train_indices[for_other]] = other_labels
+                n_new_units += res.n_split - n_group
+                cur_max_label += res.n_split - n_group
+                group_invalidated_ids = []
+
+            # divvy up my log proportion
+            assert res.sub_proportions.shape == res.means.shape[:1] == (res.n_split,)
+            group_lp = self.b.log_proportions[res.unit_ids].double().logsumexp(dim=0)
+            split_log_props = res.sub_proportions.double().log() + group_lp
+            split_log_props = split_log_props.clamp_(min=self.LP_MIN)
+
+            # -- assign new parameters
+            # first split result units go into the group ids, later get new units
+            # start with proportions
+            new_logprop[cur_out_ids] = split_log_props[:new_group_count]
+            new_logprop[group_invalidated_ids] = -torch.inf
+
+            # rest of parameters
+            # assign split result first params to unit_id's spot
+            self.b.means[cur_out_ids] = res.means[:new_group_count]
+            updated_ids.append(cur_out_ids.cpu())
+            self.b.means[group_invalidated_ids] = torch.nan
+            if self.signal_rank:
+                assert res.bases is not None
+                self.b.bases[cur_out_ids] = res.bases[:new_group_count]
+                self.b.bases[group_invalidated_ids] = torch.nan
+            if res.footprint_masks is not None:
+                updated_footprint_masks.append(res.footprint_masks[:new_group_count])
+
+            # append rest to new_* lists
+            if nogrowth:
+                continue
+            new_means.append(res.means[n_group:])
+            new_log_props.append(split_log_props[n_group:])
+            if self.signal_rank:
+                assert res.bases is not None
+                new_bases.append(res.bases[n_group:])
+            else:
+                new_bases.append(None)
+            if res.footprint_masks is not None:
+                new_footprint_masks.append(res.footprint_masks[n_group:])
+
+        if _early_stop or _dry_run:
+            # this is for profiling / debugging
+            return cast(SplitResult, None)
+
+        assert cur_max_label + 1 == self.n_units + n_new_units
+        assert train_labels.max() <= cur_max_label
+        assert n_new_units == sum(m.shape[0] for m in new_means)
+        assert n_new_units == sum(lp.numel() for lp in new_log_props)
+        if self.signal_rank:
+            assert all(b is not None for b in new_bases)
+            assert n_new_units == sum(b.shape[0] for b in new_bases)  # type: ignore  # ty: ignore[x]
+
+        # resize params to allow space for the new guys
+        Korig = self.n_units
+        self.n_units = Knew = Korig + n_new_units
+        logger.dartsortdebug(
+            f"Split created {n_new_units} new units ({Korig} -> {Knew}), while "
+            f"removing {n_shrink} units."
+        )
+        self.b.means.resize_(Knew, *self.b.means.shape[1:])
+        self.b.log_proportions.resize_(Knew, *self.b.log_proportions.shape[1:])
+        if self.signal_rank:
+            self.b.bases.resize_(Knew, *self.b.bases.shape[1:])
+        self.unit_ids = torch.arange(Knew)
+        self._remap_unit_footprints_(
+            F.pad(torch.arange(Korig), (0, n_new_units), value=-1)
+        )
+
+        # assign new unit parameters
+        k0 = Korig
+        self.b.log_proportions[:Korig] = new_logprop
+        for nm, nlp, nb in zip(new_means, new_log_props, new_bases, strict=True):
+            newk = nlp.numel()
+            self.b.means[k0 : k0 + newk] = nm
+            self.b.log_proportions[k0 : k0 + newk] = nlp.to(self.b.log_proportions)
+            if nb is not None:
+                self.b.bases[k0 : k0 + newk] = nb
+            k0 += newk
+        assert k0 == Knew
+        if updated_footprint_masks:
+            self._set_unit_footprint_(
+                torch.concatenate([*updated_ids, torch.arange(Korig, Knew)]),
+                torch.concatenate([*updated_footprint_masks, *new_footprint_masks]),
+            )
+        self._check_logprop(allow_neginf=True)
+
+        # discard invalidated units, so that many labels need to change
+        discard = UnitRemapping.discard_mapping(
+            Knew, invalidated_ids, train_labels.device
+        )
+        self.cleanup(discard)
+        # tell train data about this
+        lut, n_new = train_data.remap(remapping=discard, distances=None)
+        del lut  # ignoring this LUT, since we'll shortly get another
+        self.add_new_blank_units(n_new)
+        # and we will shortly give these labels to train data
+        F.threshold(train_labels, -1, Knew, inplace=True)
+        train_labels = discard.padded_map()[train_labels]
+        self._check_logprop()
+        if pnoid:
+            assert self.b.means.isfinite().all()
+            assert self.b.log_proportions.isfinite().all()
+            if self.signal_rank:
+                assert self.b.bases.isfinite().all()
+
+        # call data methods for processing splits
+        distances = self.unit_distance_matrix()
+        if pnoid:
+            assert discard.mapping.max() < distances.shape[0]
+            assert train_labels.max() < distances.shape[0]
+        lut, n_new = train_data.update_from_split(
+            train_candidate_mask, train_labels_mask, train_labels, distances
+        )
+        self.add_new_blank_units(n_new)
+        self.update_lut(lut)
+        assert self.lut_params is not None
+        self.lut_params.check()
+
+        return SplitResult(
+            n_new_units=n_new_units,
+            n_shrink=n_shrink,
+            train_unit_mask=train_candidate_mask,
+            train_split_spike_mask=train_labels_mask,
+            train_split_spike_labels=train_labels,
+        )
+
+    def _check_logprop(self, *, allow_neginf: bool = False):
+        if not allow_neginf:
+            assert self.b.log_proportions.isfinite().all()
+        assert self.noise_log_prop.isfinite()
+        _lp = torch.logaddexp(self.noise_log_prop, self.non_noise_log_proportion())
+        _assert_propclose(_lp, torch.zeros_like(_lp))
+
 
 class TruncatedMixtureModel(BaseMixtureModel):
-    MAX_BATCH_SPIKES = 2**18
-
     def __init__(
         self,
         *,
@@ -3071,20 +4520,13 @@ class TruncatedMixtureModel(BaseMixtureModel):
             p=p,
         )
 
-    @classmethod
-    def initialize_from_dense_data_and_responsibilities(
-        cls,
+    def fit_dense_blocks(
+        self,
         *,
-        signal_rank: int,
-        erp: NeighborhoodFiller,
         data: ComponentBlockData,
         responsibilities: Tensor,
-        noise: KroneckerNoise,
-        neighb_cov: NeighborhoodCovariance,
         total_log_proportions: Tensor,
         noise_log_prop: Tensor | float = -torch.inf,
-        p: TMMParams,
-        min_channel_count: int | None = None,
         fix_responsibilities: bool | None = None,
     ) -> ComponentBlockFitResult:
         """Fit units with fixed label posterior
@@ -3099,10 +4541,10 @@ class TruncatedMixtureModel(BaseMixtureModel):
 
         total_log_proportions is per-block.
         """
-        if min_channel_count is None:
-            min_channel_count = p.min_channel_count
-        n_blocks, width = data.block_unit_ids.shape
-        assert responsibilities.shape == (data.N, width)
+        assert self.erp is not None
+        assert self.noise is not None
+        n_blocks, max_block_units = data.block_unit_ids.shape
+        assert responsibilities.shape == (data.N, max_block_units)
         assert total_log_proportions.shape == (n_blocks,)
         proposed = data.block_unit_ids >= 0
         valid = torch.zeros_like(proposed)
@@ -3119,19 +4561,19 @@ class TruncatedMixtureModel(BaseMixtureModel):
             channel_mask, block_means, block_bases, chan_coverage = (
                 initialize_params_from_dense_data(
                     data=block_data,
-                    rank=signal_rank,
-                    erp=erp,
-                    min_channel_count=min_channel_count,
-                    noise=noise,
+                    rank=self.signal_rank,
+                    erp=self.erp,
+                    min_channel_count=self.p.min_channel_count,
+                    noise=self.noise,
                     weights=block_resp,
-                    prior_pseudocount=p.prior_pseudocount,
+                    prior_pseudocount=self.p.prior_pseudocount,
                 )
             )
             assert chan_coverage is not None
             block_valid = channel_mask.any(dim=1)
             valid[b, proposed_ixs[block_valid]] = True
             means.append(block_means[block_valid])
-            if signal_rank:
+            if self.signal_rank:
                 assert block_bases is not None
                 bases.append(block_bases[block_valid])
             block_resp = block_resp[:, block_valid]
@@ -3151,32 +4593,23 @@ class TruncatedMixtureModel(BaseMixtureModel):
         K = means.shape[0]
         assert log_proportions.shape == (K,)
         means = means.view(K, -1)
-        if signal_rank:
-            bases = torch.concatenate(bases).view(K, signal_rank, -1)
+        if self.signal_rank:
+            bases = torch.concatenate(bases).view(K, self.signal_rank, -1)
         else:
             bases = None
 
-        self = cls(
+        model = TruncatedMixtureModel(
             log_proportions=log_proportions,
             means=means,
             bases=bases,
             noise_log_prop=torch.as_tensor(noise_log_prop),
-            neighb_cov=neighb_cov,
-            noise=noise,
-            erp=erp,
-            p=p,
+            neighb_cov=self.neighb_cov,
+            noise=self.noise,
+            erp=self.erp,
+            p=self.p,
         )
 
-        valid_counts = valid.sum(dim=1)
-        block_unit_ids = contiguous_block_unit_ids(valid_counts)
-        valid_ixs = torch.argsort(
-            valid.logical_not().to(torch.int8), dim=1, stable=True
-        )
-        valid_ixs = valid_ixs[:, : block_unit_ids.shape[1]]
-        valid_ixs = valid_ixs.where(block_unit_ids >= 0, width)
-        responsibilities = F.pad(responsibilities, (0, 1))
-        responsibilities = responsibilities.gather(1, valid_ixs[data.block_ids])
-        data = data.with_block_unit_ids(block_unit_ids)
+        data, responsibilities = data.keep_units_by_resp(valid, responsibilities)
         if not kept_mask.all():
             (kept_ixs,) = kept_mask.nonzero(as_tuple=True)
             responsibilities = responsibilities[kept_ixs]
@@ -3184,7 +4617,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
 
         # get lut, which will never change
         candidates = torch.where(
-            responsibilities > 0, block_unit_ids[data.block_ids], -1
+            responsibilities > 0, data.block_unit_ids[data.block_ids], -1
         )
         if pnoid:
             assert (responsibilities > 0).any(dim=1).all()
@@ -3194,78 +4627,23 @@ class TruncatedMixtureModel(BaseMixtureModel):
             neighborhoods=data.data.neighborhoods,
             neighborhood_ids=data.data.stable_neighb_ids,
             neighb_supset=data.data.neighb_supset,
-            n_units=self.n_units,
+            n_units=model.n_units,
         )
-        self.update_lut(lut)
+        model.update_lut(lut)
 
         # run some em steps
-        responsibilities, block_elbos = self.dense_em(
+        responsibilities, block_elbos = model.dense_em(
             data=data,
             responsibilities=responsibilities,
             fix_responsibilities=fix_responsibilities,
         )
         return ComponentBlockFitResult(
-            model=self,
+            model=model,
             data=data,
             responsibilities=responsibilities,
             valid=valid,
             kept_mask=kept_mask,
             block_elbos=block_elbos,
-        )
-
-    def e_step(
-        self,
-        data: TruncatedSpikeData | FullProposalDataView,
-        *,
-        show_progress: bool = False,
-        allow_blanks: bool = False,
-    ) -> TruncatedEStepResult:
-        assert self.lut_params is not None
-        candidates = torch.empty(
-            (data.N, data.n_candidates), dtype=torch.long, device=data.device
-        )
-        stats = SufficientStatistics.zeros(
-            n_units=self.n_units,
-            n_lut=self.lut_params.n_lut,
-            n_channels=self.neighb_cov.n_channels,
-            feature_rank=self.neighb_cov.feat_rank,
-            signal_rank=self.signal_rank,
-            device=self.b.means.device,
-            skip_noise=False,
-        )
-        elbo_sum = torch.zeros((), device=self.b.means.device, dtype=torch.double)
-        elbo_weight = torch.zeros_like(elbo_sum)
-        for batch in data.batches(show_progress=show_progress, desc="E"):
-            batch_scores = self.score_batch(
-                batch, n_candidates=data.n_candidates, allow_blanks=allow_blanks
-            )
-            batch_stats = self.estep_stats_batch(
-                batch, batch_scores, allow_blanks=allow_blanks
-            )
-            stats.combine(batch_stats, eps=self.eps)
-            _add_spike_elbos_(elbo_sum, batch_scores, batch.sample_weights)
-            if batch.sample_weights is None:
-                elbo_weight += batch.whitenedx.shape[0]
-            else:
-                elbo_weight += batch.sample_weights.sum()
-            candidates[batch.batch] = batch_scores.candidates
-        if self.p.prior_pseudocount:
-            elbo_sum += _unit_log_priors(
-                means=self.b.means,
-                bases=self.b.bases,
-                neighb_cov=self.neighb_cov,
-                prior_pseudocount=self.p.prior_pseudocount,
-            ).sum()
-        _finalize_e_stats(
-            means=self.b.means,
-            bases=self.b.bases,
-            stats=stats,
-            lut=self.lut,
-            lut_params=self.lut_params,
-            neighb_cov=self.neighb_cov,
-        )
-        return TruncatedEStepResult(
-            candidates=candidates, stats=stats, elbo=elbo_sum / elbo_weight
         )
 
     def m_step(
@@ -3275,6 +4653,14 @@ class TruncatedMixtureModel(BaseMixtureModel):
         skip_proportions: bool = False,
         active_units: Tensor | None = None,
     ):
+        _finalize_e_stats(
+            means=self.b.means,
+            bases=self.b.bases,
+            stats=stats,
+            lut=self.lut,
+            lut_params=self.lut_params,
+            neighb_cov=self.neighb_cov,
+        )
         if not skip_proportions:
             assert stats.noise_N is not None
             lp = self._update_log_proportions_(stats.resp_N, stats.noise_N)
@@ -3324,211 +4710,6 @@ class TruncatedMixtureModel(BaseMixtureModel):
         if not skip_proportions:
             assert lp is not None
             assert lp.isfinite().all()
-
-    def dense_em(
-        self,
-        data: ComponentBlockData,
-        responsibilities: Tensor,
-        *,
-        fix_responsibilities: bool | None = None,
-        debug: bool = False,
-    ) -> tuple[Tensor, np.ndarray]:
-        assert self.lut_params is not None
-        if fix_responsibilities is None:
-            fix_responsibilities = self.p.fix_responsibilities
-        if not fix_responsibilities:
-            responsibilities = responsibilities.clone()
-        assert responsibilities.shape == (data.N, data.width)
-        device = data.block_ids.device
-        block_elbos = []
-        j = -1
-        block_elbo_sums = torch.zeros(data.n_blocks, device=device, dtype=torch.double)
-        spike_weights = data.data.sample_weights
-        if spike_weights is None:
-            spike_weights = block_elbo_sums.new_ones(data.N)
-        block_weights = torch.zeros_like(block_elbo_sums)
-        block_weights.index_add_(0, data.block_ids, spike_weights.double())
-        block_weights = block_weights.where(block_weights > 0, 1.0)
-        valid = (data.block_unit_ids >= 0).nonzero(as_tuple=True)
-        unit_block_ids = torch.full_like(self.unit_ids, -1).to(device)
-        unit_block_ids[data.block_unit_ids[valid]] = valid[0]
-        assert (unit_block_ids >= 0).all()
-        unit_block_ids_host = unit_block_ids.numpy(force=True)
-
-        # track active set, and stop converged guys early
-        active_blocks = np.ones(data.n_blocks, dtype=bool)
-        active_units = None
-        active_ixs = None
-        active_data = data
-        active_resp = responsibilities
-        batches = active_data.to_batches(self.lut)
-
-        stats = SufficientStatistics.zeros(
-            n_units=self.n_units,
-            n_lut=self.lut_params.n_lut,
-            n_channels=self.neighb_cov.n_channels,
-            feature_rank=self.neighb_cov.feat_rank,
-            signal_rank=self.signal_rank,
-            device=self.b.means.device,
-            skip_noise=True,
-        )
-        if self.p.robust_strategy == "huber":
-            mstep_weights_need_scores = True
-        elif self.p.robust_strategy == "none":
-            mstep_weights_need_scores = False
-        else:
-            panic(self.p.robust_strategy)
-        for j in range(self.p.em_iters):
-            check_elbo = j >= self.p.criterion_em_iters
-            if check_elbo:
-                block_elbo_sums.zero_()
-            for batch, scands, local_luts in batches:
-                bresp = active_resp[batch.batch]
-                if not fix_responsibilities or check_elbo or mstep_weights_need_scores:
-                    # compute log liks for convergence testing below
-                    batch_scores = self.score_batch(
-                        batch=batch,
-                        n_candidates=batch.candidates.shape[1],
-                        fixed_responsibilities=bresp,
-                        skip_responsibility=True,
-                        skip_noise=True,
-                        scands=scands,
-                    )
-                    if not fix_responsibilities:
-                        # e step. candidate order is fixed, so no topk needed.
-                        bresp = batch_scores.log_liks.softmax(dim=1)
-                        active_resp[batch.batch] = bresp
-                        batch_scores.responsibilities = bresp
-                else:
-                    # too soon to test convergence, no need for log liks
-                    batch_scores = Scores(
-                        log_liks=bresp,  # unused, just to fill the field.
-                        responsibilities=bresp,
-                        candidates=batch.candidates,
-                        duties=None,
-                    )
-                if check_elbo:
-                    _add_spike_elbos_(
-                        block_elbo_sums,
-                        batch_scores,
-                        batch.sample_weights,
-                        block_ids=active_data.block_ids[batch.batch],
-                    )
-                batch_stats = self.estep_stats_batch(
-                    batch=batch,
-                    scores=batch_scores,
-                    scands=scands,
-                    local_luts=local_luts,
-                )
-                stats.combine(batch_stats, eps=self.eps)
-            if check_elbo and self.p.prior_pseudocount:
-                unit_log_priors = _unit_log_priors(
-                    means=self.b.means,
-                    bases=self.b.bases,
-                    neighb_cov=self.neighb_cov,
-                    prior_pseudocount=self.p.prior_pseudocount,
-                )
-                block_elbo_sums.index_add_(0, unit_block_ids, unit_log_priors)
-            _finalize_e_stats(
-                means=self.b.means,
-                bases=self.b.bases,
-                stats=stats,
-                lut=self.lut,
-                lut_params=self.lut_params,
-                neighb_cov=self.neighb_cov,
-            )
-            self.m_step(stats, skip_proportions=True, active_units=active_units)
-            self.update_lut(self.lut)
-
-            if check_elbo:
-                block_elbo = block_elbo_sums.div(block_weights).cpu().numpy()
-                if block_elbos:
-                    block_elbo = np.where(active_blocks, block_elbo, block_elbos[-1])
-                assert np.isfinite(block_elbo).all()
-                block_elbos.append(block_elbo)
-            if len(block_elbos) >= 2:
-                converged = block_elbos[-1] - block_elbos[-2] < self.p.elbo_atol
-                if converged[active_blocks].any():
-                    active_blocks = np.logical_and(active_blocks, ~converged)
-                    if not active_blocks.any():
-                        break
-                    active_units = np.flatnonzero(active_blocks[unit_block_ids_host])
-                    active_units = torch.from_numpy(active_units).to(device)
-                    n_active_spikes = np.diff(active_data.block_indptr)[
-                        active_blocks
-                    ].sum()
-                    if n_active_spikes <= 0.75 * active_data.N:
-                        if not fix_responsibilities and active_ixs is not None:
-                            responsibilities[active_ixs] = active_resp
-                        active_data, kept = active_data.keep_blocks(active_blocks)
-                        active_ixs = kept if active_ixs is None else active_ixs[kept]
-                        active_resp = responsibilities[active_ixs]
-                        batches = active_data.to_batches(self.lut)
-            stats.reset_(
-                n_units=self.n_units,
-                n_channels=self.neighb_cov.n_channels,
-                feature_rank=self.neighb_cov.feat_rank,
-                signal_rank=self.signal_rank,
-            )
-        if not fix_responsibilities and active_ixs is not None:
-            responsibilities[active_ixs] = active_resp
-
-        if block_elbos:
-            elbo_history = np.stack(block_elbos, axis=0)
-        else:
-            elbo_history = np.zeros((0, data.n_blocks))
-        if debug and block_elbos:
-            begend = elbo_history[-1] - elbo_history[0]
-            delbos = np.diff(elbo_history, axis=0)
-            smalldif = delbos.min(initial=0.0)
-            bigdiff = delbos.max(initial=0.0)
-            logger.dartsortdebug(
-                f"Fixed fit elbo end-start in [{begend.min():0.4f}, {begend.max():0.4f}] "
-                f"over {data.n_blocks} blocks and {j + 1} iterations, "
-                f"biggest and smallest diffs {bigdiff:0.4f} and {smalldif:0.4f}."
-            )
-
-        # Since responsibilities are fixed, it's possible (I think) for the
-        # support of the likelihoods to drift away slightly from the weights',
-        # and this can lead to slightly negative elbo changes. giving a little
-        # more leeway than in em() here for when to panic about it.
-        # in fact, I'm going to comment this assertion out, but leaving the
-        # comment here.
-        # assert (len(elbos) < 2) or (elbos[-1] > elbos[0] - 5e-2)
-
-        return responsibilities, elbo_history
-
-    def score(
-        self,
-        data: DenseSpikeData,
-        *,
-        skip_noise: bool = False,
-        skip_responsibility: bool = True,
-    ) -> Scores:
-        return self.score_blocks(
-            ComponentBlockData.single(data, self.unit_ids),
-            skip_noise=skip_noise,
-            skip_responsibility=skip_responsibility,
-        )
-
-    def score_blocks(
-        self,
-        data: ComponentBlockData,
-        *,
-        skip_noise: bool = False,
-        skip_responsibility: bool = True,
-    ) -> Scores:
-        scores = []
-        for batch, scands, _ in data.to_batches(self.lut):
-            batch_scores = self.score_batch(
-                batch=batch,
-                n_candidates=batch.candidates.shape[1],
-                skip_responsibility=skip_responsibility,
-                skip_noise=skip_noise,
-                scands=scands,
-            )
-            scores.append(batch_scores)
-        return concatenate_scores(scores)
 
     def score_features(
         self,
@@ -3666,1118 +4847,63 @@ class TruncatedMixtureModel(BaseMixtureModel):
         else:
             self.lut_params.update(self.b.means, self.b.bases, self.neighb_cov, lut)
 
-    def propose_split(
-        self,
-        ctx: ModelSelectionContext,
-        group: Tensor,
-        *,
-        debug: bool = False,
-        keep_original_components: bool = False,
-    ) -> tuple[SplitCaseProposal | None, SplitCaseDebugInfo | None]:
-        assert self.noise is not None
-        assert self.erp is not None
-
-        single = group.numel() == 1
-        if single:
-            k = self.p.single_split_k
-        else:
-            k = self.p.split_k
-
-        # get dense train set slice in group
-        split_data = ctx.train_data.dense_slice_by_unit(
-            group,
-            gen=self.rg,
-            min_count=self.p.min_count,
-            labels=ctx.train_labels,
-            min_per_neighborhood=self.p.min_channel_count,
-        )
-        if split_data is None and debug:
-            return None, SplitCaseDebugInfo(bailed=True, bail_reason="count")
-        elif split_data is None:
-            return None, None
-
-        if keep_original_components:
-            ixs = split_data.indices
-            split_data_labels = ctx.train_labels.to(ixs.device)[ixs]
-        else:
-            split_data_labels = None
-
-        # kmeans on interp whitened feats
-        kmeans_responsibilities, kmeans_x, kmeans_chans = try_kmeans(
-            data=split_data,
-            k=k,
-            erp=self.erp,
-            gen=self.rg,
-            feature_rank=self.noise.rank,
-            min_count=self.p.split_min_count,
-            min_channel_count=self.p.min_channel_count,
-            n_kmeans_tries=self.p.kmeans_tries,
-            kmeans_beta=self.p.kmeans_beta,
-            n_kmeanspp_tries=self.p.kmeanspp_tries,
-            bail_at=int(single),
-            debug=debug,
-            whiten=self.p.whiten_split,
-            force_labels=split_data_labels,
-            kmeanspp_metric=self.p.split_kmeanspp_metric,
-            scale_dist_args=self.p.scale_dist_args,
-        )
-        if kmeans_responsibilities is None and debug:
-            group_str = ",".join(map(str, group.tolist()))
-            logger.dartsortverbose(f"Split {group_str}: kmeans bailed.")
-            return None, SplitCaseDebugInfo(
-                bailed=True,
-                bail_reason="kmeans",
-                kmeans_x=kmeans_x,
-                split_data=split_data,
-                kmeans_chans=kmeans_chans,
-            )
-        elif kmeans_responsibilities is None:
-            return None, None
-        assert kmeans_responsibilities.shape[1] >= 1
-        if debug:
-            assert kmeans_x is not None
-        proposal = SplitCaseProposal(
-            group=group,
-            train_indices=split_data.indices,
-            kmeans_responsibilities=kmeans_responsibilities,
-            kmeans_x=kmeans_x,
-            kmeans_chans=kmeans_chans,
-        )
-        return proposal, None
-
-    def check_splits(
-        self,
-        ctx: ModelSelectionContext,
-        proposals: list[SplitCaseProposal],
-        *,
-        debug: bool = False,
-        fix_responsibilities: bool | None = None,
-    ) -> list[tuple[SplitCaseResult, SplitCaseDebugInfo | None]]:
-        assert self.noise is not None
-        assert self.erp is not None
-        if not proposals:
-            return []
-        if debug:
-            assert len(proposals) == 1
-        results: list[SplitCaseResult] = [None] * len(proposals)
-        debug_infos: list[SplitCaseDebugInfo | None] = [None] * len(proposals)
-
-        # initialize dense model with fixed resps
-        n_kmeans_units = [p.kmeans_responsibilities.shape[1] for p in proposals]
-        width = max(n_kmeans_units)
-        split_fit = (
-            TruncatedMixtureModel.initialize_from_dense_data_and_responsibilities(
-                data=ComponentBlockData.from_block_sizes(
-                    ctx.train_data.dense_slice(
-                        torch.concatenate([p.train_indices for p in proposals])
-                    ),
-                    [p.train_indices.numel() for p in proposals],
-                    contiguous_block_unit_ids(torch.tensor(n_kmeans_units)),
-                ),
-                responsibilities=torch.concatenate(
-                    [
-                        F.pad(p.kmeans_responsibilities, (0, width - n))
-                        for p, n in zip(proposals, n_kmeans_units, strict=True)
-                    ]
-                ),
-                signal_rank=self.signal_rank,
-                erp=self.erp,
-                noise=self.noise,
-                neighb_cov=self.neighb_cov,
-                total_log_proportions=torch.stack(
-                    [
-                        self.b.log_proportions[p.group].logsumexp(dim=0)
-                        for p in proposals
-                    ]
-                ),
-                noise_log_prop=self.b.noise_log_prop,
-                p=self.p,
-                fix_responsibilities=fix_responsibilities,
-            )
-        )
-        split_model = split_fit.model
-        n_split_units = (split_fit.data.block_unit_ids >= 0).sum(dim=1).tolist()
-        if debug:
-            kmeans_x = proposals[0].kmeans_x
-            assert kmeans_x is not None
-            debug_infos[0] = SplitCaseDebugInfo(
-                split_model=split_model,
-                kmeans_x=kmeans_x[split_fit.kept_mask],
-                kmeans_chans=proposals[0].kmeans_chans,
-                kmeans_responsibilities=split_fit.responsibilities,
-                split_data=split_fit.data.data,
-            )
-
-        # if we start and end with 1, bail. if not single, then who knows what happened,
-        # let's accept it as long as the improvement was good (below).
-        survivors = []
-        for j, proposal in enumerate(proposals):
-            if proposal.group.numel() > 1 or n_split_units[j] > 1:
-                survivors.append(j)
-            elif debug:
-                dinfo_j = debug_infos[j]
-                assert dinfo_j is not None
-                group_str = ",".join(map(str, proposal.group.tolist()))
-                logger.dartsortverbose(
-                    f"Split {group_str}: only {n_split_units[j]} of {n_kmeans_units[j]} sub-units."
-                )
-                debug_infos[j] = replace(dinfo_j, bailed=True, bail_reason="fit")
-        if not survivors:
-            return list(zip(results, debug_infos, strict=True))
-        full_train, survivor_ixs = split_fit.data.select_blocks(survivors)
-        split_responsibilities = split_fit.responsibilities[survivor_ixs]
-        full_train_scores = split_model.score_blocks(full_train)
-        distances = split_model.unit_distance_matrix()
-
-        # see if that dog hunts
-        merge_proposals = []
-        eval_indices = []
-        for b, j in enumerate(survivors):
-            in_block = full_train.block_slice(b)
-            if ctx.eval_data is None:
-                assert ctx.eval_scores.log_liks.shape[0] == ctx.train_data.N
-                cur_scores = ctx.eval_scores.slice(full_train.data.indices[in_block])
-            else:
-                split_eval_data = ctx.eval_data.dense_slice_by_unit(
-                    proposals[j].group, gen=self.rg, labels=ctx.eval_labels
-                )
-                assert split_eval_data is not None
-                assert ctx.eval_scores.log_liks.shape[0] == ctx.eval_data.N
-                eval_indices.append(split_eval_data.indices)
-                cur_scores = ctx.eval_scores.slice(split_eval_data.indices)
-            units = full_train.block_unit_ids[b, : n_split_units[j]]
-            merge_proposals.append(
-                MergeProposal(
-                    group=proposals[j].group,
-                    block=b,
-                    pair_mask=distances[units][:, units] <= self.p.split_max_distance,
-                    responsibilities=split_responsibilities[
-                        in_block, : n_split_units[j]
-                    ],
-                    cur_scores=cur_scores,
-                    use_cl_alpha=True,
-                )
-            )
-        if ctx.eval_data is None:
-            full_eval = None
-        else:
-            full_eval = ComponentBlockData.from_block_sizes(
-                ctx.eval_data.dense_slice(torch.concatenate(eval_indices)),
-                [ixs.numel() for ixs in eval_indices],
-                full_train.block_unit_ids,
-            )
-        merge_results = brute_merge(
-            full_model=split_model,
-            full_train=full_train,
-            full_eval=full_eval,
-            full_train_scores=full_train_scores,
-            proposals=merge_proposals,
-            debug=debug,
-        )
-
-        for b, j in enumerate(survivors):
-            group = proposals[j].group
-            merge_res = merge_results[b]
-            single = group.numel() == 1
-            if debug or logger.isEnabledFor(DARTSORTVERBOSE):
-                group_str = ",".join(map(str, group.tolist()))
-            else:
-                group_str = ""
-            if debug:
-                debug_infos[j] = replace(debug_infos[j], merge_res=merge_res)  # ty: ignore[invalid-argument-type]
-
-            # same as above policy in "single" case
-            if single and merge_res is not None and merge_res.grouping.n_groups <= 1:
-                if debug:
-                    logger.dartsortdebug(
-                        f"Split {group_str}: merged all {n_split_units[j]} split sub-units."
-                    )
-                    debug_infos[j] = replace(
-                        debug_infos[j],  # ty: ignore[invalid-argument-type]
-                        bailed=True,
-                        bail_reason="merge <= 1 groups",
-                    )
-                continue
-
-            # reject bad proposals
-            if merge_res is not None and merge_res.improvement <= 0.0:
-                if debug:
-                    logger.dartsortdebug(
-                        f"Split {group_str}: mini-merge improvement {merge_res.improvement:0.3f} too small."
-                    )
-                    debug_infos[j] = replace(
-                        debug_infos[j],  # ty: ignore[invalid-argument-type]
-                        bailed=True,
-                        bail_reason=f"improvement {merge_res.improvement:0.3f}",
-                    )
-                continue
-
-            # handle edge case when merge_res is none. this could arise when there are no
-            # allowed partitions, so handle that first.
-            pair_mask = merge_proposals[b].pair_mask
-            assert pair_mask is not None
-            no_allowed_partitions = not pair_mask.clone().fill_diagonal_(False).any()
-            if no_allowed_partitions:
-                assert merge_res is None
-                # units are too separated to merge. just assign by scoring.
-                in_block = full_train.block_slice(b)
-                units = full_train.block_unit_ids[b, : n_split_units[j]]
-                train_labels = full_train_scores.log_liks[in_block, : units.numel()]
-                train_labels = train_labels.argmax(dim=1)
-                train_indices = full_train.data.indices[in_block]
-                n_split = units.numel()
-                means = split_model.b.means[units]
-                bases = split_model.b.bases[units] if self.signal_rank else None
-                sub_proportions = split_model.b.log_proportions[units].softmax(dim=0)
-            elif merge_res is None:
-                if debug:
-                    logger.dartsortdebug(
-                        f"Split {group_str}: no split, merge failed with allowed partitions."
-                    )
-                    debug_infos[j] = replace(
-                        debug_infos[j],  # ty: ignore[invalid-argument-type]
-                        bailed=True,
-                        bail_reason="merge_fail",  # ty: ignore[invalid-argument-type]
-                    )
-                continue
-            else:
-                train_labels = merge_res.train_assignments
-                train_indices = merge_res.train_indices
-
-                # handle -1s in group ids: requires flattening the train_assignments
-                gids = merge_res.grouping.group_ids
-                gkeep = (gids >= 0).logical_and_(
-                    (train_labels == gids.unsqueeze(1)).any(1)
-                )
-                (gkeep,) = gkeep.nonzero(as_tuple=True)
-                unflat_group_ids = gids[gkeep].unique()
-                flatspace = gids.new_full(
-                    (merge_res.grouping.n_groups_before_demolish,), -1
-                )
-                flat_group_ids = torch.arange(
-                    unflat_group_ids.numel(), device=gids.device
-                )
-                flatspace[unflat_group_ids] = flat_group_ids
-                if pnoid:
-                    assert torch.isin(train_labels, unflat_group_ids).all()
-                train_labels = flatspace[train_labels]
-                if pnoid:
-                    assert (train_labels >= 0).all()
-
-                n_split = unflat_group_ids.numel()
-                means = merge_res.means[unflat_group_ids]
-                if merge_res.bases is not None:
-                    bases = merge_res.bases[unflat_group_ids]
-                else:
-                    bases = None
-                sub_proportions = merge_res.sub_proportions[unflat_group_ids]
-                sub_proportions /= sub_proportions.sum()
-                if pnoid:
-                    assert (sub_proportions > 0).all()
-                    _psum = sub_proportions.sum()
-                    _assert_propclose(_psum, torch.ones_like(_psum))
-                    assert train_labels.max() == n_split - 1
-
-            if logger.isEnabledFor(DARTSORTVERBOSE):
-                _l, _c = train_labels.unique(return_counts=True)
-                imp = None if merge_res is None else merge_res.improvement
-                if imp and imp > 0 and n_split != 1:
-                    logger.dartsortverbose(
-                        f"Split {group_str}: {n_split} parts with improvement {imp}, "
-                        f"assigned to {_l.tolist()} with counts {_c.tolist()}."
-                    )
-            if pnoid:
-                _lp = sub_proportions.sum()
-                assert sub_proportions.shape == (n_split,)
-                _assert_propclose(_lp, torch.ones_like(_lp))
-
-            results[j] = SuccessfulSplitCaseResult(
-                unit_ids=group,
-                n_split=n_split,
-                train_indices=train_indices,
-                train_assignments=train_labels,
-                means=means,
-                bases=bases,
-                sub_proportions=sub_proportions,
-            )
-        return list(zip(results, debug_infos, strict=True))
-
-    def propose_and_check_splits(
-        self, ctx: ModelSelectionContext, groups: Iterable[Tensor]
-    ) -> Iterator[SplitCaseResult]:
-        proposals = []
-        n_spikes = 0
-        for group in groups:
-            proposal, _ = self.propose_split(ctx, group)
-            if proposal is None:
-                continue
-            proposals.append(proposal)
-            n_spikes += proposal.train_indices.numel()
-            if n_spikes >= self.MAX_BATCH_SPIKES:
-                for split_res, _ in self.check_splits(ctx, proposals):
-                    yield split_res
-                proposals = []
-                n_spikes = 0
-        for split_res, _ in self.check_splits(ctx, proposals):
-            yield split_res
-
-    def split(
-        self,
-        ctx: ModelSelectionContext,
-        *,
-        show_progress: bool = True,
-        friend_distance: float | None = None,
-        _stop_after: int | None = None,
-        _dry_run: bool = False,
-    ) -> SplitResult:
-        if friend_distance is None:
-            friend_distance = self.p.split_friend_distance
-        split_groups = self.group_units_by_distance(
-            distance=friend_distance,
-            max_group_size=max(1, self.p.split_k - 1),
-        )
-        if _stop_after:
-            split_groups = [
-                sg for _, sg in zip(range(_stop_after), split_groups, strict=False)
-            ]
-        if show_progress:
-            split_groups = progbar(split_groups, desc="Split", smoothing=0.0)
-
-        split_results = self.propose_and_check_splits(ctx, split_groups)
-        split_result = self._apply_splits(
-            split_results,
-            train_data=ctx.train_data,
-            _early_stop=bool(_stop_after),
-            _dry_run=_dry_run,
-        )
-
-        # split generates a lot of weird small buffers
-        gc.collect()
-        torch.cuda.empty_cache()
-
-        return split_result
-
-    def group_units_by_distance(
-        self, distance: float, max_group_size: int
-    ) -> Iterable[Tensor]:
-        if not distance:
-            return self.unit_ids[:, None]
-        distances = self.unit_distance_matrix()
-        # restrict my merge such that units which don't overlap at all aren't
-        # considered. to trim search, but also because bad solutions can
-        # occur in that case.
-        un_adj = (self.lut.b.lut < self.lut.b.unit_ids.shape[0]).float()
-        uu_not_adj = (un_adj @ self.neighb_cov.b.neighb_adj @ un_adj.T) == 0
-        distances.masked_fill_(uu_not_adj, torch.inf)
-        distances.diagonal().zero_()
-        return tree_groups(
-            distances, max_group_size=max_group_size, max_distance=distance
-        )
-
-    def propose_and_check_merges(
-        self,
-        ctx: ModelSelectionContext,
-        groups: Iterable[tuple[Tensor, Tensor | None]],
-        *,
-        debug: bool = False,
-    ) -> Iterator[tuple[Tensor, GroupMergeResult]]:
-        proposals = []
-        train_indices = []
-        eval_indices = []
-        n_spikes = 0
-        for group, pair_mask in groups:
-            assert group.numel() <= self.p.max_group_size
-            group_train_data = ctx.train_data.dense_slice_by_unit(
-                group,
-                gen=self.rg,
-                labels=ctx.train_labels,
-                min_per_unit=self.p.min_count,
-            )
-            assert group_train_data is not None
-            train_indices.append(group_train_data.indices)
-            if ctx.eval_data is None:
-                assert ctx.eval_scores.log_liks.shape[0] == ctx.train_data.N
-                cur_scores = ctx.eval_scores.slice(group_train_data.indices)
-            else:
-                group_eval_data = ctx.eval_data.dense_slice_by_unit(
-                    group, gen=self.rg, labels=ctx.eval_labels
-                )
-                assert group_eval_data is not None
-                assert ctx.eval_scores.log_liks.shape[0] == ctx.eval_data.N
-                eval_indices.append(group_eval_data.indices)
-                cur_scores = ctx.eval_scores.slice(group_eval_data.indices)
-            proposals.append(
-                MergeProposal(
-                    group=group,
-                    block=len(proposals),
-                    pair_mask=pair_mask,
-                    responsibilities=None,
-                    cur_scores=cur_scores,
-                    use_cl_alpha=not self.p.cl_split_only,
-                )
-            )
-            n_spikes += group_train_data.N
-            if n_spikes >= self.MAX_BATCH_SPIKES:
-                yield from self.check_merges(
-                    ctx, proposals, train_indices, eval_indices, debug=debug
-                )
-                proposals = []
-                train_indices = []
-                eval_indices = []
-                n_spikes = 0
-        yield from self.check_merges(
-            ctx, proposals, train_indices, eval_indices, debug=debug
-        )
-
-    def check_merges(
-        self,
-        ctx: ModelSelectionContext,
-        proposals: list[MergeProposal],
-        train_indices: list[Tensor],
-        eval_indices: list[Tensor],
-        *,
-        debug: bool = False,
-    ) -> list[tuple[Tensor, GroupMergeResult]]:
-        if not proposals:
-            return []
-        block_unit_ids = torch.nn.utils.rnn.pad_sequence(
-            [torch.as_tensor(p.group, device=ctx.train_data.device) for p in proposals],
-            batch_first=True,
-            padding_value=-1,
-        )
-        full_train = ComponentBlockData.from_block_sizes(
-            ctx.train_data.dense_slice(torch.concatenate(train_indices)),
-            [ixs.numel() for ixs in train_indices],
-            block_unit_ids,
-        )
-        if ctx.eval_data is None:
-            full_eval = None
-        else:
-            full_eval = ComponentBlockData.from_block_sizes(
-                ctx.eval_data.dense_slice(torch.concatenate(eval_indices)),
-                [ixs.numel() for ixs in eval_indices],
-                block_unit_ids,
-            )
-        group_results = brute_merge(
-            full_model=self,
-            full_train=full_train,
-            full_eval=full_eval,
-            full_train_scores=self.score_blocks(full_train),
-            proposals=proposals,
-            debug=debug,
-        )
-        return [(p.group, res) for p, res in zip(proposals, group_results, strict=True)]
-
-    def merge(
-        self,
-        ctx: ModelSelectionContext,
-        *,
-        pair_mask: Tensor | None = None,
-        show_progress: bool = True,
-    ) -> UnitRemapping:
-        """Break into subgroups and merge those. This will also modify data objects."""
-        result_map = UnitRemapping.identity(self.n_units)
-        any_merged = False
-
-        # this is a good opportunity to discard dead units
-        result_map.mapping[lut_blank_units(self.lut)] = -1
-
-        groups = self.group_units_by_distance(
-            distance=self.p.merge_max_distance, max_group_size=self.p.max_group_size
-        )
-        groups = [g for g in groups if g.numel() > 1]
-
-        if show_progress:
-            groups = progbar(groups, desc="Merge", smoothing=0.0)
-        if pair_mask is None:
-            groups_and_masks = ((group, None) for group in groups)
-        else:
-            groups_and_masks = (
-                (group, pair_mask[group[:, None], group[None, :]]) for group in groups
-            )
-
-        for group, group_res in self.propose_and_check_merges(ctx, groups_and_masks):
-            # no-merge cases
-            if group_res is None:
-                continue
-            if group_res.improvement <= 0:
-                continue
-            if group_res.grouping.n_groups == group.numel():
-                continue
-            if logger.isEnabledFor(DARTSORTVERBOSE):
-                logger.dartsortverbose(
-                    "Group %s best partition %s had improvement %s.",
-                    group.tolist(),
-                    group_res.grouping.group_ids.tolist(),
-                    group_res.improvement,
-                )
-            any_merged = True
-
-            group_ids = group_res.grouping.group_ids.cpu()
-            groups_full = group_ids.unique()
-            groups_kept = groups_full[groups_full >= 0]
-            assert groups_kept.numel() == group_res.grouping.n_groups
-
-            # log(new_props) = props[group].sum() * sub_props)
-            group_log_prop = self.b.log_proportions[group].logsumexp(dim=0)
-            new_log_props = group_res.sub_proportions.log().add_(group_log_prop)
-            new_log_props = new_log_props.clamp_(min=self.LP_MIN)
-            if pnoid and not new_log_props[groups_kept].isfinite().all():
-                raise AssertionError(
-                    f"Non-finite log proportions in merge of group {group.tolist()} "
-                    f"with partition {group_ids.tolist()}: {new_log_props=}, "
-                    f"{group_res.sub_proportions=}, {group_log_prop=}."
-                )
-
-            # demolish case. throw these away.
-            ids_discard = group[group_ids == -1]
-            result_map.mapping[ids_discard] = -1
-            self.b.log_proportions[ids_discard] = -torch.inf
-            self.b.means[ids_discard] = torch.nan
-            if self.signal_rank:
-                self.b.bases[ids_discard] = torch.nan
-
-            for g in groups_kept:
-                ids_in_group = group[group_ids == g]
-
-                # else, move component to first id in group and throw rest away
-                first = ids_in_group[0]
-                rest = ids_in_group[1:]
-                if pnoid:
-                    assert first == ids_in_group.min()
-
-                # first retains id (for now, cleanup below remaps to flat)
-                result_map.mapping[ids_in_group] = first
-
-                # first gets the parameter update
-                self.b.log_proportions[first] = new_log_props[g]
-                self.b.means[first] = group_res.means[g]
-                if self.signal_rank:
-                    assert group_res.bases is not None
-                    self.b.bases[first] = group_res.bases[g]
-
-                # rest are poisoned
-                self.b.log_proportions[rest] = -torch.inf
-                self.b.means[rest] = torch.nan
-                if self.signal_rank:
-                    self.b.bases[rest] = torch.nan
-            if pnoid:
-                _assert_propclose(
-                    self.b.log_proportions[group].logsumexp(dim=0), group_log_prop
-                )
-
-        # possible early exit
-        noop = result_map.is_identity()
-        if any_merged:
-            assert not noop
-        if noop:
-            return result_map
-
-        # fix up my parameters, update the datasets, and update the lut
-        flat_map = self.cleanup(result_map)
-        distances = self.unit_distance_matrix()
-        if pnoid:
-            assert not distances.isnan().any()
-        lut, n_new = ctx.train_data.remap(remapping=flat_map, distances=distances)
-        assert lut is not None
-        assert not n_new
-        self.update_lut(lut)
-        assert self.lut_params is not None
-        self._check_logprop()
-        self.lut_params.check()
-
-        # merge generates a lot of weird small buffers
-        gc.collect()
-        torch.cuda.empty_cache()
-
-        return flat_map
-
-    def demolish(
-        self,
-        *,
-        train_data: TruncatedSpikeData,
-        val_data: TruncatedSpikeData,
-        show_progress: bool = True,
-        allow_uncovered: bool = False,
-        _stop_after: int | None = None,
-    ) -> UnitRemapping:
-        """Destroy units with bad generalization."""
-        # score train and validation sets, determine unit responsibilities in both
-        train_scores = self.soft_assign(
-            data=train_data, needs_bootstrap=False, full_proposal_view=True
-        )
-        val_scores = self.soft_assign(
-            data=val_data, needs_bootstrap=False, full_proposal_view=True
-        )
-        mean_train_resp = mean_responsibilities(
-            scores=train_scores, n_units=self.n_units, weights=train_data.sample_weights
-        )
-        mean_val_resp = mean_responsibilities(
-            scores=val_scores, n_units=self.n_units, weights=val_data.sample_weights
-        )
-        val_row_crit = proportion_adjusted_row_criterion(
-            log_liks=val_scores.log_liks,
-            candidates=val_scores.candidates,
-            orig_log_props=self.b.log_proportions,
-            new_log_props=demolition_log_proportions(
-                mean_train_resp, self.b.noise_log_prop, self.n_units
-            ),
-            cl_alpha=self.p.demolish_cl_alpha,
-        )
-
-        # checking this invariant at the top
-        assert self.b.log_proportions.isfinite().all()
-
-        # units in groups may care about demolition of their neighbors, so work in groups
-        groups = self.group_units_by_distance(
-            distance=self.p.merge_max_distance, max_group_size=self.p.max_group_size
-        )
-        if show_progress:
-            groups = progbar(groups, desc="Demolish", smoothing=0.0)
-        demolished = torch.zeros_like(self.unit_ids, dtype=torch.bool)
-        for j, group in enumerate(groups):
-            group_res = evaluate_group_demolitions(
-                mm=self,
-                group=group,
-                mean_train_resp=mean_train_resp,
-                mean_eval_resp=mean_val_resp,
-                train_scores=train_scores,
-                eval_scores=val_scores,
-                eval_row_crit=val_row_crit,
-                train_data=train_data,
-                eval_data=val_data,
-            )
-            if _stop_after and j > _stop_after:
-                # for profiling
-                return cast(UnitRemapping, None)
-            if group_res.improvement <= 0:
-                continue
-            assert group_res.demolished is not None
-            group_demolished = group_res.demolished.cpu()
-            if not group_demolished.any():
-                continue
-            demolish_ids = group[group_demolished]
-            if logger.isEnabledFor(DARTSORTVERBOSE):
-                logger.dartsortverbose(
-                    "Demolish %s (in group %s) with improvement=%s.",
-                    demolish_ids.tolist(),
-                    group.tolist(),
-                    group_res.improvement,
-                )
-            demolished[demolish_ids] = True
-
-        # apply demolition to mixture model and train data
-        # update log proportions and LUT
-        res = self.destroy_units(
-            unit_ids=self.unit_ids[demolished],
-            train_data=train_data,
-            train_scores=train_scores,
-            allow_uncovered=allow_uncovered,
-        )
-        assert self.lut_params is not None
-        self.lut_params.check()
-        return res
-
-    def reset_noise_log_prop(self):
-        tmp = self.b.log_proportions.new_empty((self.n_units + 1,))
-        tmp[: self.n_units] = self.b.log_proportions
-        tmp[-1] = tmp[: self.n_units].logsumexp(dim=0) - torch.log(
-            torch.tensor(float(self.n_units))
-        )
-        tmp = F.log_softmax(tmp, dim=0)
-        self.b.log_proportions.copy_(tmp[: self.n_units])
-        self.b.noise_log_prop.copy_(tmp[-1])
-
-    def non_noise_log_proportion(self):
-        return self.b.log_proportions.logsumexp(dim=0)
-
     @property
     def centroids(self) -> Tensor:
         """Interface used by unit_distance_matrix."""
         return self.b.means
 
-    def destroy_units(
-        self,
-        unit_ids: Tensor,
-        *,
-        train_data: TruncatedSpikeData,
-        train_scores: Scores,
-        full_proposal_view: bool = True,
-        allow_uncovered: bool = False,
-    ) -> UnitRemapping:
-        """Remove components from the mixture and reallocate their log proportions
+    def unit_channel_coverage(self) -> Tensor:
+        in_lut = (self.lut.b.lut < self.lut.b.unit_ids.shape[0]).float()
+        obs_ix = self.neighb_cov.b.obs_ix
+        n_channels = self.neighb_cov.n_channels
+        indicator = in_lut.new_zeros((obs_ix.shape[0], n_channels + 1))
+        indicator.scatter_(1, obs_ix, 1.0)
+        return (in_lut @ indicator[:, :n_channels]) > 0
 
-        Log proportions are reallocated by removing unit_ids' responsiblities
-        for train spikes, re-normalizing, then comparing the means of those
-        responsibilities to the original means.
-        """
-        # determine mean responsibilities before and after removing units
-        orig_prop = mean_responsibilities(
-            train_scores, n_units=self.n_units, weights=train_data.sample_weights
-        )
-        destroy_scores = remove_units_from_scores(train_scores, unit_ids)
-        new_prop = mean_responsibilities(
-            destroy_scores, n_units=self.n_units, weights=train_data.sample_weights
-        )
-        assert orig_prop.shape == new_prop.shape == (self.n_units + 1,)
-
-        # this op won't change noise log prop, so remove that factor
-        orig_prop = orig_prop[: self.n_units]
-        orig_prop /= orig_prop.sum()
-        new_prop = new_prop[: self.n_units]
-        new_prop /= new_prop.sum()
-
-        # check some conditions hold
-        assert torch.all(new_prop[unit_ids] == 0)
-        rest_mask = torch.isin(self.unit_ids, unit_ids.to(self.unit_ids)).logical_not_()
-        rest_ids = self.unit_ids[rest_mask]
-        new_rest_prop = new_prop[rest_ids]
-        old_rest_prop = orig_prop[rest_ids]
-        assert torch.all(new_rest_prop >= old_rest_prop - 1e-7)
-        assert new_rest_prop.isfinite().all()
-
-        # new proportions will have -inf for unit_ids, normalized for rest
-        new_lp = torch.full_like(new_prop, -torch.inf)
-        new_lp[rest_ids] = new_rest_prop.log().clamp(min=TruncatedMixtureModel.LP_MIN)
-        new_lp = new_lp.log_softmax(dim=0)
-
-        # correctly normalize
-        non_noise_lp = torch.log1p(-self.b.noise_log_prop.exp())
-        new_lp += non_noise_lp
-
-        # apply update
-        self.b.log_proportions[:] = new_lp.to(self.b.log_proportions)
-        self.b.log_proportions.clamp_(min=self.LP_MIN)
-        self._check_logprop()
-
-        # now, having done this, re-score train data and do a candidate update
-        # this gives train_data the opportunity to push new units into the top
-        # slot instead of having -1s. if those were -1s, some neighborhoods could
-        # have no top candidates, leading to a crash in update() called in remap()
-        _ = self.soft_assign(
-            data=train_data,
-            full_proposal_view=full_proposal_view,
-            needs_bootstrap=False,
-        )
-
-        # discard the units and notify train data
-        remap = UnitRemapping.discard_mapping(self.n_units, unit_ids)
-        self.cleanup(remap)
-        lut, n_new = train_data.remap(
-            remapping=remap,
-            distances=None if allow_uncovered else self.unit_distance_matrix(),
-            allow_uncovered=allow_uncovered,
-        )
-        assert lut is not None
-        if allow_uncovered:
-            assert not n_new
-        if n_new:
-            self.add_new_blank_units(n_new)
-        self.update_lut(lut, no_parameter_changes=not n_new)
-
-        return remap
-
-    def cleanup(self, remapping: UnitRemapping) -> UnitRemapping:
-        """
-        The returned mapping still has the same number of elements as the input
-        (which is the original number of units), but this function flattens the
-        space of positive ids.
-
-        So, all entries of remapping which map to the same id will now map to the
-        same flattened ID.
-
-        This function also cleans up parameters. The new unit count will be
-        the number of unique positive mapping targets of remapping. The parameters
-        in each resulting unit will be taken from the first appearance of each
-        remapped ID.
-        """
-        # torch doesn't have return_index
-        uniq_remapped_ids, uniq_first_inds = np.unique(
-            remapping.mapping.cpu(),
-            return_index=True,
-            return_inverse=False,
-            return_counts=False,
-        )
-        uniq_remapped_ids = torch.from_numpy(uniq_remapped_ids)
-        uniq_first_inds = torch.from_numpy(uniq_first_inds)
-        assert uniq_first_inds.shape == uniq_remapped_ids.shape
-        uniq_first_inds = uniq_first_inds[uniq_remapped_ids >= 0]
-        uniq_remapped_ids = uniq_remapped_ids[uniq_remapped_ids >= 0]
-
-        # figure out flat mapping this is filled out in the for loop
-        # (could probably use the unique inverse if you had your thinking cap on)
-        new_n_units = uniq_remapped_ids.numel()
-        new_ids = torch.arange(new_n_units)
-        new_remapping = UnitRemapping(mapping=torch.full_like(remapping.mapping, -1))
-
-        # check invariant below holds at the top, else can't guarantee it below
-        assert self.b.log_proportions[uniq_first_inds].isfinite().all()
-
-        # poison discarded units
-        (discard,) = (remapping.mapping.cpu() == -1).nonzero(as_tuple=True)
-        self.b.log_proportions[discard] = -torch.inf
-        self.b.means[discard] = torch.nan
-        if self.signal_rank:
-            self.b.bases[discard] = torch.nan
-        assert self.b.log_proportions[uniq_first_inds].isfinite().all()
-
-        # rearrange parameters and delete parameters for destroyed units
-        if (uniq_first_inds >= new_ids).all():
-            # since we read later indices than are being written, in place is fine
-            _assert_sameids(uniq_first_inds.sort().values, uniq_first_inds)
-            _assert_sameids(new_ids, torch.arange(new_n_units))
-            old_id = new_id = -1
-            for old_id, new_id in zip(uniq_first_inds, new_ids, strict=True):
-                assert old_id >= new_id
-                new_remapping.mapping[remapping.mapping == old_id] = new_id
-                if old_id == new_id:
-                    continue
-
-                self.b.means[new_id] = self.b.means[old_id]
-                self.b.log_proportions[new_id] = self.b.log_proportions[old_id]
-                if self.signal_rank:
-                    self.b.bases[new_id] = self.b.bases[old_id]
-
-                self.b.means[old_id] = torch.nan
-                self.b.log_proportions[old_id] = -torch.inf
-                if self.signal_rank:
-                    self.b.bases[old_id] = torch.nan
-            assert new_id == new_n_units - 1 <= old_id
-        else:
-            # this case is really only hit in testing. i'm asserting that this is
-            # a permutation, because that's all i've got implemented
-            # new_ids is sorted, uniq_first_inds not
-            _assert_sameids(uniq_first_inds.sort().values, new_ids)
-            _assert_sameids(new_ids, uniq_remapped_ids)
-            new_remapping.mapping.copy_(remapping.mapping)
-            self.b.means[new_ids] = self.b.means[uniq_first_inds]
-            self.b.log_proportions[new_ids] = self.b.log_proportions[uniq_first_inds]
-            if self.signal_rank:
-                self.b.bases[new_ids] = self.b.bases[uniq_first_inds]
-            self.b.log_proportions[new_n_units:] = -torch.inf
-
-        # double check to fix up log props. should exp-sum to 1-noiseprop
-        logsum = self.b.log_proportions.logsumexp(dim=0)
-        targsum = torch.log(1.0 - self.b.noise_log_prop.exp())
-        _assert_propclose(logsum, targsum)
-        self.b.log_proportions.add_(targsum - logsum)
-        assert self.b.log_proportions[:new_n_units].isfinite().all()
-        assert self.b.log_proportions[new_n_units:].isneginf().all()
-        logger.dartsortdebug("Cleanup %s -> %s.", self.n_units, new_n_units)
-
-        self.n_units = new_n_units
-        self.unit_ids = new_ids
-        self.b.means.resize_(new_n_units, *self.b.means.shape[1:])
-        self.b.log_proportions.resize_(new_n_units, *self.b.log_proportions.shape[1:])
-        if self.signal_rank:
-            self.b.bases.resize_(new_n_units, *self.b.bases.shape[1:])
-
-        # final checks (historically easy for me to get this remapping stuff wrong)
-        self._check_logprop()
-        assert self.b.means[:, 0].isfinite().all()
-        if self.signal_rank:
-            assert self.b.bases[:, 0, 0].isfinite().all()
-
-        return new_remapping
-
-    def add_new_blank_units(self, n_new: int):
-        if not n_new:
-            return
-        new_n_units = self.n_units + n_new
-        self.b.means.resize_(new_n_units, *self.b.means.shape[1:])
-        self.b.log_proportions.resize_(new_n_units, *self.b.log_proportions.shape[1:])
-        self.b.means[self.n_units :].zero_()
-        self.b.log_proportions[self.n_units :].fill_(self.LP_MIN)
-        if self.signal_rank:
-            self.b.bases.resize_(new_n_units, *self.b.bases.shape[1:])
-            self.b.bases[self.n_units :].zero_()
-        self.n_units = new_n_units
-        self.unit_ids = torch.arange(new_n_units)
-
-    def _apply_splits(
-        self,
-        unit_splits: Iterable[SplitCaseResult],
-        train_data: TruncatedSpikeData,
-        *,
-        _early_stop: bool = False,
-        _dry_run: bool = False,
-    ):
-        assert train_data.candidates is not None
-        cur_train_labels = train_data.candidates[:, 0]
-        train_labels = torch.full_like(cur_train_labels, -1)
-        train_candidate_mask = torch.zeros_like(train_labels, dtype=torch.bool)
-        train_labels_mask = torch.zeros_like(train_labels, dtype=torch.bool)
-
-        n_new_units = 0
-        n_shrink = 0
-        new_means = []
-        new_log_props = []
-        new_bases = []
-        cur_max_label = self.n_units - 1
-        invalidated_ids = []
-
-        new_logprop = torch.asarray(
-            self.b.log_proportions, copy=True, dtype=torch.double
-        )
-
-        for res in unit_splits:
-            if res is None or _dry_run:
-                continue
-
-            unit_ids = res.unit_ids.tolist()
-            n_group = len(unit_ids)
-
-            # which candidates need updating? which labels change directly from this split?
-            cur_cands_changed = torch.isin(
-                cur_train_labels, res.unit_ids.to(cur_train_labels)
-            )
-            train_candidate_mask.logical_or_(cur_cands_changed)
-            train_labels_mask[res.train_indices] = True
-
-            # assign labels within the group; split ids 0 through groupsize-1 get orig ids
-            for j, unit_id in enumerate(res.unit_ids):
-                for_j = res.train_assignments == j
-                train_labels[res.train_indices[for_j]] = unit_id
-
-            # handle case where unit count decreases
-            new_group_count = min(res.n_split, n_group)
-            cur_out_ids = res.unit_ids[:new_group_count]
-            nogrowth = res.n_split <= n_group
-            if nogrowth:
-                # note: train_labels already has -1s for these guys. still, need to invalidate
-                # params, return log proportion, etc. let's mark these as invalid and throw them
-                # away with a rotate later.
-                group_invalidated_ids = unit_ids[new_group_count:]
-                invalidated_ids.extend(group_invalidated_ids)
-                n_shrink += n_group - res.n_split
-            else:
-                # making new ids. start them at 0, offset by K.
-                (for_other,) = (res.train_assignments >= n_group).nonzero(as_tuple=True)
-                assert for_other.numel() > 0
-                other_labels = res.train_assignments[for_other]
-                other_labels -= other_labels.amin()
-                other_labels.add_(cur_max_label + 1)
-                train_labels[res.train_indices[for_other]] = other_labels
-                n_new_units += res.n_split - n_group
-                cur_max_label += res.n_split - n_group
-                group_invalidated_ids = []
-
-            # divvy up my log proportion
-            assert res.sub_proportions.shape == res.means.shape[:1] == (res.n_split,)
-            group_lp = self.b.log_proportions[res.unit_ids].double().logsumexp(dim=0)
-            split_log_props = res.sub_proportions.double().log() + group_lp
-            split_log_props = split_log_props.clamp_(min=self.LP_MIN)
-
-            # -- assign new parameters
-            # first split result units go into the group ids, later get new units
-            # start with proportions
-            new_logprop[cur_out_ids] = split_log_props[:new_group_count]
-            new_logprop[group_invalidated_ids] = -torch.inf
-
-            # rest of parameters
-            # assign split result first params to unit_id's spot
-            self.b.means[cur_out_ids] = res.means[:new_group_count]
-            self.b.means[group_invalidated_ids] = torch.nan
-            if self.signal_rank:
-                assert res.bases is not None
-                self.b.bases[cur_out_ids] = res.bases[:new_group_count]
-                self.b.bases[group_invalidated_ids] = torch.nan
-
-            # append rest to new_* lists
-            if nogrowth:
-                continue
-            new_means.append(res.means[n_group:])
-            new_log_props.append(split_log_props[n_group:])
-            if self.signal_rank:
-                assert res.bases is not None
-                new_bases.append(res.bases[n_group:])
-            else:
-                new_bases.append(None)
-
-        if _early_stop or _dry_run:
-            # this is for profiling / debugging
-            return cast(SplitResult, None)
-
-        assert cur_max_label + 1 == self.n_units + n_new_units
-        assert train_labels.max() <= cur_max_label
-        assert n_new_units == sum(m.shape[0] for m in new_means)
-        assert n_new_units == sum(lp.numel() for lp in new_log_props)
-        if self.signal_rank:
-            assert all(b is not None for b in new_bases)
-            assert n_new_units == sum(b.shape[0] for b in new_bases)  # type: ignore  # ty: ignore[x]
-
-        # resize params to allow space for the new guys
-        Korig = self.n_units
-        self.n_units = Knew = Korig + n_new_units
-        logger.dartsortdebug(
-            f"Split created {n_new_units} new units ({Korig} -> {Knew}), while "
-            f"removing {n_shrink} units."
-        )
-        self.b.means.resize_(Knew, *self.b.means.shape[1:])
-        self.b.log_proportions.resize_(Knew, *self.b.log_proportions.shape[1:])
-        if self.signal_rank:
-            self.b.bases.resize_(Knew, *self.b.bases.shape[1:])
-        self.unit_ids = torch.arange(Knew)
-
-        # assign new unit parameters
-        k0 = Korig
-        self.b.log_proportions[:Korig] = new_logprop
-        for nm, nlp, nb in zip(new_means, new_log_props, new_bases, strict=True):
-            newk = nlp.numel()
-            self.b.means[k0 : k0 + newk] = nm
-            self.b.log_proportions[k0 : k0 + newk] = nlp.to(self.b.log_proportions)
-            if nb is not None:
-                self.b.bases[k0 : k0 + newk] = nb
-            k0 += newk
-        assert k0 == Knew
-        self._check_logprop(allow_neginf=True)
-
-        # discard invalidated units, so that many labels need to change
-        discard = UnitRemapping.discard_mapping(
-            Knew, invalidated_ids, train_labels.device
-        )
-        self.cleanup(discard)
-        # tell train data about this
-        lut, n_new = train_data.remap(remapping=discard, distances=None)
-        del lut  # ignoring this LUT, since we'll shortly get another
-        self.add_new_blank_units(n_new)
-        # and we will shortly give these labels to train data
-        F.threshold(train_labels, -1, Knew, inplace=True)
-        train_labels = discard.padded_map()[train_labels]
-        self._check_logprop()
-        if pnoid:
-            assert self.b.means.isfinite().all()
-            assert self.b.log_proportions.isfinite().all()
-            if self.signal_rank:
-                assert self.b.bases.isfinite().all()
-
-        # call data methods for processing splits
-        distances = self.unit_distance_matrix()
-        if pnoid:
-            assert discard.mapping.max() < distances.shape[0]
-            assert train_labels.max() < distances.shape[0]
-        lut, n_new = train_data.update_from_split(
-            train_candidate_mask, train_labels_mask, train_labels, distances
-        )
-        self.add_new_blank_units(n_new)
-        self.update_lut(lut)
+    def _empty_stats(self, *, skip_noise: bool) -> SufficientStatistics:
         assert self.lut_params is not None
-        self.lut_params.check()
-
-        return SplitResult(
-            n_new_units=n_new_units,
-            n_shrink=n_shrink,
-            train_unit_mask=train_candidate_mask,
-            train_split_spike_mask=train_labels_mask,
-            train_split_spike_labels=train_labels,
+        return SufficientStatistics.zeros(
+            n_units=self.n_units,
+            n_lut=self.lut_params.n_lut,
+            n_channels=self.neighb_cov.n_channels,
+            feature_rank=self.neighb_cov.feat_rank,
+            signal_rank=self.signal_rank,
+            device=self.b.means.device,
+            skip_noise=skip_noise,
         )
 
-    def _check_logprop(self, *, allow_neginf: bool = False):
-        if not allow_neginf:
-            assert self.b.log_proportions.isfinite().all()
-        assert self.noise_log_prop.isfinite()
-        _lp = torch.logaddexp(self.noise_log_prop, self.non_noise_log_proportion())
-        _assert_propclose(_lp, torch.zeros_like(_lp))
+    def unit_log_priors(self) -> Tensor:
+        if not self.p.prior_pseudocount:
+            return self.b.means.new_zeros((self.n_units,), dtype=torch.double)
+        return _unit_log_priors(
+            means=self.b.means,
+            bases=self.b.bases,
+            neighb_cov=self.neighb_cov,
+            prior_pseudocount=self.p.prior_pseudocount,
+        )
+
+    def _block_batches(
+        self, data: ComponentBlockData
+    ) -> list[tuple[SpikeDataBatch, SparseCandidates, BatchLocalLUTs]]:
+        return data.to_batches(
+            self.lut, sparse_lut=self.lut, sparse_neighb_ids=data.data.stable_neighb_ids
+        )
+
+    def split_features(self, data: DenseSpikeData) -> tuple[Tensor, Tensor]:
+        assert self.erp is not None
+        assert self.noise is not None
+        return interp_split_features(
+            data=data,
+            erp=self.erp,
+            feature_rank=self.noise.rank,
+            min_channel_count=self.p.min_channel_count,
+            whiten=self.p.whiten_split,
+        )
+
+    def _unit_params(self, unit_ids: Tensor) -> tuple[Tensor, Tensor | None, None]:
+        if not self.signal_rank:
+            return self.b.means[unit_ids], None, None
+        return self.b.means[unit_ids], self.b.bases[unit_ids], None
 
     def _bad_numbers_error(
         self, elb: float | None, stats: SufficientStatistics | None = None
@@ -4843,7 +4969,8 @@ def get_truncated_datasets(
             clustering_features_cfg=clustering_features_cfg,
             computation_cfg=computation_cfg,
         )
-    full_features = stable_features.features
+    full_features = stable_features.interp_features
+    assert full_features is not None
     full_neighbs = stable_features.neighborhoods.to(device=device)
     del stable_features
     prgeom = pad_geom(motion.rgeom, device=device)
@@ -5481,18 +5608,7 @@ class TruncatedKmeanspp:
         device = self.X.device
         n_neighbs = neighborhoods.n_neighborhoods
         neighb_ids = neighborhoods.b.neighborhood_ids
-        cent_visible = self.visible[:, self.Xneighbixs[centroid_ixs]]
-
-        neighb_centers: dict[int, tuple[Tensor, NeighborhoodCenters]] = {}
-        for ni in range(n_neighbs):
-            (cand,) = cent_visible[ni].nonzero(as_tuple=True)
-            if not cand.numel():
-                # kmeans++ ran out of components before covering this neighborhood
-                continue
-            neighb_centers[ni] = (
-                cand,
-                self.centers_in_neighborhood(ni, centroid_ixs[cand]),
-            )
+        neighb_centers = self.neighborhood_centers(centroid_ixs)
 
         full_labels = torch.full(x.shape[:1], -1, dtype=torch.long, device=device)
         for i0 in range(0, x.shape[0], chunk_size):
@@ -5521,6 +5637,44 @@ class TruncatedKmeanspp:
         if n_unlabeled:
             logger.warning(f"kmeans++ left {n_unlabeled} spikes unlabeled.")
         return full_labels
+
+    def neighborhood_centers(
+        self, centroid_ixs: Tensor
+    ) -> dict[int, tuple[Tensor, NeighborhoodCenters]]:
+        cent_visible = self.visible[:, self.Xneighbixs[centroid_ixs]]
+        neighb_centers: dict[int, tuple[Tensor, NeighborhoodCenters]] = {}
+        for ni in range(self.n_neighb):
+            (cand,) = cent_visible[ni].nonzero(as_tuple=True)
+            if not cand.numel():
+                # kmeans++ ran out of components before covering this neighborhood
+                continue
+            cand_ctrs = self.centers_in_neighborhood(ni, centroid_ixs[cand])
+            neighb_centers[ni] = cand, cand_ctrs
+        return neighb_centers
+
+    def hard_assign(
+        self,
+        *,
+        features: Tensor,
+        neighborhood_ids: Tensor,
+        neighb_centers: dict[int, tuple[Tensor, NeighborhoodCenters]],
+    ) -> Tensor:
+        max_nc_obs = self.neighborhoods.shape[1]
+        labels = torch.full(
+            features.shape[:1], -1, dtype=torch.long, device=features.device
+        )
+        order, indptr, _ = sort_to_csr(neighborhood_ids, self.n_neighb)
+        indptr_list = indptr.tolist()
+        for ni, (cand, centers) in neighb_centers.items():
+            members = order[indptr_list[ni] : indptr_list[ni + 1]]
+            if not members.numel():
+                continue
+            wx = features[members]
+            xsq = wx.view(members.numel(), self.feat_rank, max_nc_obs)
+            xsq = xsq.square().sum(dim=1)
+            d = self.center_dists(wx, xsq, centers)
+            labels[members] = cand[d.argmin(dim=1)]
+        return labels
 
     def centers_in_neighborhood(
         self, ni: int, center_ixs: Tensor
@@ -5836,7 +5990,7 @@ def _truncated_kmeanspp_commit_(distsq: Tensor, ix: Tensor, d: Tensor) -> None:
 
 
 def run_split(
-    tmm: TruncatedMixtureModel,
+    tmm: BaseMixtureModel,
     *,
     train_data: TruncatedSpikeData,
     val_data: TruncatedSpikeData | None,
@@ -5865,7 +6019,7 @@ def run_split(
 
 
 def run_merge(
-    tmm: TruncatedMixtureModel,
+    tmm: BaseMixtureModel,
     train_data: TruncatedSpikeData,
     val_data: TruncatedSpikeData | None,
     prog_level: int,
@@ -5891,7 +6045,7 @@ def run_merge(
 
 def violation_pair_mask(
     *,
-    tmm: TruncatedMixtureModel,
+    tmm: BaseMixtureModel,
     full_data: BatchedSpikeData | None,
     original_sorting: DARTsortSorting | None,
     prog_level: int,
@@ -5948,7 +6102,7 @@ def violation_pair_mask(
 
 def save_tmm_labels(
     *,
-    tmm: TruncatedMixtureModel,
+    tmm: BaseMixtureModel,
     stepname: str,
     save_step_labels_format: str | None,
     full_data: BatchedSpikeData,
@@ -6233,7 +6387,7 @@ def tree_groups(
 
 def brute_merge(
     *,
-    full_model: "TruncatedMixtureModel",
+    full_model: BaseMixtureModel,
     full_train: ComponentBlockData,
     full_eval: ComponentBlockData | None,
     full_train_scores: Scores,
@@ -6249,8 +6403,6 @@ def brute_merge(
     This handles a block of groups / proposals, so many groups at once. The return is
     a list with the result for each proposal.
     """
-    assert full_model.erp is not None
-    assert full_model.noise is not None
     p = full_model.p
     results: list[GroupMergeResult] = [None] * len(proposals)
 
@@ -6317,18 +6469,14 @@ def brute_merge(
     # fit subgroup models with fixed responsibilities
     subset_input, _ = full_train.select_blocks(live_blocks)
     n_subsets = [r.shape[1] for r in subset_resps]
-    width = max(n_subsets)
-    subset_fit = TruncatedMixtureModel.initialize_from_dense_data_and_responsibilities(
+    max_block_units = max(n_subsets)
+    subset_fit = full_model.fit_dense_blocks(
         data=subset_input.with_block_unit_ids(
             contiguous_block_unit_ids(torch.tensor(n_subsets))
         ),
         responsibilities=torch.concatenate(
-            [F.pad(r, (0, width - r.shape[1])) for r in subset_resps]
+            [F.pad(r, (0, max_block_units - r.shape[1])) for r in subset_resps]
         ),
-        signal_rank=full_model.signal_rank,
-        erp=full_model.erp,
-        noise=full_model.noise,
-        neighb_cov=full_model.neighb_cov,
         total_log_proportions=torch.stack(
             [
                 full_model.b.log_proportions[
@@ -6337,7 +6485,6 @@ def brute_merge(
                 for b, n in zip(live_blocks, n_units, strict=True)
             ]
         ),
-        p=p,
     )
     assert int(subset_fit.valid.sum()) == sum(n_subsets)
     subset_models = subset_fit.model
@@ -6447,23 +6594,29 @@ def brute_merge(
         train_weights = subset_train.data.sample_weights
         if train_weights is not None:
             train_weights = train_weights[in_block]
-        train_assignments, means, bases, sub_props = _extract_partition(
-            part=best_part,
-            responsibilities=responsibilities[g],
-            subset_resps=subset_resps[g],
-            train_full_scores=train_full_scores[g],
-            train_subset_scores=_block_scores(
-                train_subset_scores, in_block, n_subsets[g], noise=False
-            ),
-            full_means=full_model.b.means[full_units],
-            full_bases=full_model.b.bases[full_units]
-            if full_model.signal_rank
-            else None,
-            subset_means=subset_models.b.means[subset_units],
-            subset_bases=(
-                subset_models.b.bases[subset_units] if full_model.signal_rank else None
-            ),
-            train_weights=train_weights,
+        full_means, full_bases, full_footprint_masks = full_model._unit_params(
+            full_units
+        )
+        subset_means, subset_bases, subset_footprint_masks = subset_models._unit_params(
+            subset_units
+        )
+        train_assignments, means, bases, footprint_masks, sub_props = (
+            _extract_partition(
+                part=best_part,
+                responsibilities=responsibilities[g],
+                subset_resps=subset_resps[g],
+                train_full_scores=train_full_scores[g],
+                train_subset_scores=_block_scores(
+                    train_subset_scores, in_block, n_subsets[g], noise=False
+                ),
+                full_means=full_means,
+                full_bases=full_bases,
+                full_footprint_masks=full_footprint_masks,
+                subset_means=subset_means,
+                subset_bases=subset_bases,
+                subset_footprint_masks=subset_footprint_masks,
+                train_weights=train_weights,
+            )
         )
         results[k] = SuccessfulGroupMergeResult(
             grouping=best_part,
@@ -6472,6 +6625,7 @@ def brute_merge(
             train_indices=subset_train.data.indices[in_block],
             means=means,
             bases=bases,
+            footprint_masks=footprint_masks,
             sub_proportions=sub_props,
         )
 
@@ -6793,8 +6947,10 @@ def _extract_partition(
     train_subset_scores: Scores,
     full_means: Tensor,
     full_bases: Tensor | None,
+    full_footprint_masks: Tensor | None,
     subset_means: Tensor,
     subset_bases: Tensor | None,
+    subset_footprint_masks: Tensor | None,
     train_weights: Tensor | None,
 ):
     # spike assignments
@@ -6819,6 +6975,19 @@ def _extract_partition(
     else:
         assert subset_bases is None
         bases = None
+    if full_footprint_masks is not None:
+        assert subset_footprint_masks is not None
+        footprint_masks = torch.concatenate(
+            (
+                full_footprint_masks[part.single_ixs],
+                subset_footprint_masks[part.subset_ids],
+            ),
+            dim=0,
+        )
+        footprint_masks = footprint_masks[reorder]
+    else:
+        assert subset_footprint_masks is None
+        footprint_masks = None
 
     # fraction
     if part.single_demolish_ixs:
@@ -6842,7 +7011,7 @@ def _extract_partition(
     if pnoid:
         assert sub_props.isfinite().all()
 
-    return train_assignments, means, bases, sub_props
+    return train_assignments, means, bases, footprint_masks, sub_props
 
 
 def get_part_assignments(
@@ -6861,26 +7030,14 @@ def get_part_assignments(
     return neginf, assignments
 
 
-def try_kmeans(
+def interp_split_features(
     *,
     data: DenseSpikeData,
-    k: int,
     erp: NeighborhoodFiller,
-    gen: torch.Generator,
-    min_count: int,
-    min_channel_count: int,
     feature_rank: int,
-    n_iter: int = 100,
-    n_kmeans_tries: int = 25,
-    kmeans_beta: float = 1.0,
-    n_kmeanspp_tries: int = 25,
-    debug: bool = False,
-    whiten: bool = False,
-    bail_at: int = 1,
-    force_labels: Tensor | None = None,
-    kmeanspp_metric: SplitKmeansppMetric = "euc",
-    scale_dist_args: tuple[float, float, float] | None = None,
-) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+    min_channel_count: int,
+    whiten: bool,
+) -> tuple[Tensor, Tensor]:
     # interpolate whitened data
     channels = data.covered_channels(min_channel_count)
     if whiten:
@@ -6891,7 +7048,26 @@ def try_kmeans(
     erp_x = erp_x.view(data.N, feature_rank, -1)
     mean = data.masked_observed_mean(erp_x)[0]
     x = erp.interp_to_chans(erp_x, data.stable_neighb_ids, channels, mean=mean)
-    x = x.view(len(x), -1)
+    return x.view(len(x), -1), channels
+
+
+def try_kmeans(
+    *,
+    x: Tensor,
+    channels: Tensor,
+    k: int,
+    gen: torch.Generator,
+    min_count: int,
+    n_iter: int = 100,
+    n_kmeans_tries: int = 25,
+    kmeans_beta: float = 1.0,
+    n_kmeanspp_tries: int = 25,
+    debug: bool = False,
+    bail_at: int = 1,
+    force_labels: Tensor | None = None,
+    kmeanspp_metric: SplitKmeansppMetric = "euc",
+    scale_dist_args: tuple[float, float, float] | None = None,
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     x_ret = x if debug else None
 
     if force_labels is not None:
@@ -6929,7 +7105,7 @@ def try_kmeans(
 
 def evaluate_group_demolitions(
     *,
-    mm: TruncatedMixtureModel,
+    mm: BaseMixtureModel,
     group: Tensor,
     train_data: TruncatedSpikeData,
     eval_data: TruncatedSpikeData,
@@ -7079,7 +7255,7 @@ def labels_from_scores(scores: Scores, *, remove_noise: bool = True) -> np.ndarr
 
 def relabel_and_add_scores(
     sorting: DARTsortSorting,
-    tmm: TruncatedMixtureModel,
+    tmm: BaseMixtureModel,
     full_data: BatchedSpikeData,
     *,
     full_proposal_view=True,

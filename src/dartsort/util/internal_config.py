@@ -571,6 +571,7 @@ class RefinementConfig:
     split_friend_distance: float = 0.8
     split_distance_threshold: float = 1.5
     merge_distance_threshold: float = 1.5
+    distance_min_count_overlap: float = 0.65
     criterion_em_iters: int = 3
     hold_out_criterion: bool = True
     n_em_iters: int = 250
@@ -598,6 +599,16 @@ class RefinementConfig:
     fix_responsibilities_in_split: bool = True
     scale_dist_args: tuple[float, float, float] = (0.01, 3.0 / 4.0, 4.0 / 3.0)
     whiten_dist: bool = True
+
+    # parameters for "forward model", a latent GP GMM which models drift "forward"
+    forward_mean_prior_std: float = 3.0
+    forward_basis_prior_std: float = 0.5
+    forward_mstep_solver: Literal["joint", "ecm"] = "joint"
+    forward_ecm_sweeps: int = 1
+    forward_kernel_length_scale_um: float = 100.0
+    forward_kernel_truncation_radius_um: float = 60.0
+    forward_kernel_phase_bins: int = 16
+    forward_srgeom_max_row_pitch_um: float = 21.0
 
     # template merge parameters
     template_merge_cfg: TemplateMergeConfig | None = TemplateMergeConfig(
@@ -1120,7 +1131,7 @@ class DARTsortInternalConfig:
         return (
             is_final
             and self.is_subsampling
-            and self.refinement_cfg.refinement_strategy == "tmm"
+            and self.refinement_cfg.refinement_strategy in ("tmm", "forward")
         )
 
     @property
