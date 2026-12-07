@@ -127,6 +127,7 @@ def test_all_transformers():
         "FullProbeTemporalPCAEmbedder",
         "WaveformWhitener",
         "TruncatedMixtureModelTransformer",
+        "ForwardMixtureModelTransformer",
         "DenoisingScorer",
     }
     class_names_and_kwargs: list[tuple[str, dict[str, Any]]] = [
