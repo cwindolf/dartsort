@@ -4,6 +4,7 @@ from itertools import product
 
 import numpy as np
 import pytest
+import scipy.linalg
 import torch
 import torch.nn.functional as F
 
@@ -622,10 +623,7 @@ def test_stacked_block_fit(
         )
 
 
-def _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen):
-    lix = local_luts.batch_local_lut_ixs
-    assert torch.equal(local_luts.unit_ids[lix], scands.unit_ixs)
-    assert torch.equal(local_luts.neighb_ids[lix], scands.neighb_ixs)
+def _check_accumulate_R(tmm, batch, scands, hat_dim, gen):
     neighb_cov = tmm.neighb_cov
     coefficients = torch.rand(
         (scands.spike_ixs.shape[0], hat_dim), device=batch.xt.device, generator=gen
@@ -634,15 +632,13 @@ def _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen):
     R = batch.xt.new_zeros((tmm.n_units, nc + 1, hat_dim, frank))
     mixture._accumulate_R_(
         R,
+        neighb_groups=batch.neighb_groups,
+        scands=scands,
+        coefficients=coefficients,
         xt=batch.xt,
         CmoCooinvx=batch.CmoCooinvx,
-        coefficients=coefficients,
-        spike_ixs=scands.spike_ixs,
-        batch_local_lut_ixs=lix,
-        batch_local_lut_unit_ids=local_luts.unit_ids,
-        batch_local_lut_neighb_ids=local_luts.neighb_ids,
-        neighb_cov_obs_ix=neighb_cov.obs_ix,
-        neighb_cov_miss_near_ix=neighb_cov.miss_near_ix,
+        lut=tmm.lut,
+        neighb_cov=neighb_cov,
     )
     R = R[:, :nc]
     R_ref = batch.xt.new_zeros((tmm.n_units * (nc + 1), hat_dim, frank))
@@ -658,10 +654,7 @@ def _check_accumulate_R(tmm, batch, scands, local_luts, hat_dim, gen):
     torch.testing.assert_close(R, R_ref, rtol=1e-4, atol=1e-5 * scale)
 
 
-def _check_accumulate_forward_R(gmm, batch, scands, local_luts, hat_dim, gen):
-    lix = local_luts.batch_local_lut_ixs
-    assert torch.equal(local_luts.unit_ids[lix], scands.unit_ixs)
-    assert torch.equal(local_luts.neighb_ids[lix], scands.neighb_ixs)
+def _check_accumulate_forward_R(gmm, batch, scands, hat_dim, gen):
     neighb_kernel = gmm.neighb_kernel
     n_srgeom = neighb_kernel.b.srgeom.shape[0]
     swkrigweights = neighb_kernel.b.swkrigweights
@@ -680,15 +673,18 @@ def _check_accumulate_forward_R(gmm, batch, scands, local_luts, hat_dim, gen):
     R = batch.whitenedx.new_zeros((gmm.n_units, n_srgeom + 1, hat_dim, frank))
     forward_mixture._accumulate_forward_R_(
         R,
-        whitenedx=batch.whitenedx,
+        neighb_groups=batch.neighb_groups,
+        scands=scands,
         coefficients=coefficients,
-        spike_ixs=scands.spike_ixs,
-        phase_bin=q,
-        phase_bin_offset=t,
-        batch_local_lut_ixs=lix,
-        batch_local_lut_unit_ids=local_luts.unit_ids,
-        batch_local_swkrigweights=swkrigweights[probe_neighb_ids[local_luts.neighb_ids]],
-        batch_local_srgeom_trunc_neighbs=trunc_neighbs[local_luts.neighb_ids],
+        deterpedx=forward_mixture._deterpolate(
+            batch.whitenedx,
+            probe_neighb_ids=batch.probe_neighb_ids,
+            phase_bin=phase_bin,
+            phase_bin_offset=phase_bin_offset,
+            swkrigweights=swkrigweights,
+        ),
+        unit_drift_lut=gmm.unit_drift_lut,
+        srgeom_trunc_neighbs=trunc_neighbs,
     )
     R = R[:, :n_srgeom]
     p = probe_neighb_ids[scands.neighb_ixs]
@@ -737,19 +733,20 @@ def test_accumulate_R(moppca_simulations, mini_simulations, refinement_strategy,
             sparse_neighb_ids, sparse_lut = batch.drift_neighb_ids, gmm.unit_drift_lut
         else:
             panic(refinement_strategy)
-        [(scands, local_luts)] = mixture._sparse_candidate_batches(
+        [scands] = mixture._sparse_candidate_batches(
             scores.candidates,
             sparse_neighb_ids,
             sparse_lut,
             batch_size=scores.candidates.shape[0],
+            batch_neighb_groups=[batch.neighb_groups],
         )
-        check(gmm, batch, scands, local_luts, hat_dim, gen)
+        check(gmm, batch, scands, hat_dim, gen)
 
     dense = train_data.dense_slice(torch.arange(train_data.N, device=device))
     dense = replace(dense, batch_size=256)
     data = mixture.ComponentBlockData.single(dense, gmm.unit_ids)
-    for batch, scands, local_luts in gmm._block_batches(data):
-        check(gmm, batch, scands, local_luts, hat_dim, gen)
+    for batch, scands in gmm._block_batches(data):
+        check(gmm, batch, scands, hat_dim, gen)
 
 
 @pytest.mark.parametrize("n_chans", [1, 2])
@@ -808,6 +805,59 @@ def test_component_initialization(
 
     np.testing.assert_allclose(subspace_, emp_subspace, atol=mean_atol)
     np.testing.assert_allclose(subspace_, subspace, atol=subspace_atol)
+
+
+def test_initialize_forward_bases():
+    device = ensure_computation_config(None).actual_device()
+    rg = np.random.default_rng(0)
+    feat_rank, max_footprint, rank, basis_prior_std = 3, 10, 2, 2.0
+    footprint_sizes = [10, 7, 4]
+    n = len(footprint_sizes)
+    dim = feat_rank * max_footprint
+    grams = np.zeros((n, feat_rank, max_footprint, feat_rank, max_footprint))
+    precs = np.zeros((n, max_footprint, max_footprint))
+    kernel_invs = np.tile(np.eye(max_footprint), (n, 1, 1))
+    wsums = rg.uniform(10.0, 100.0, size=n)
+    expected = []
+    for u, g in enumerate(footprint_sizes):
+        a = rg.normal(size=(5 * g, g))
+        prec = a.T @ a / (5 * g)
+        b = rg.normal(size=(g, g))
+        kernel_inv = b @ b.T / g + np.eye(g)
+        signal = 3.0 * rg.normal(size=(feat_rank * g, rank))
+        perturbation = rg.normal(size=(feat_rank * g, feat_rank * g))
+        gram = np.kron(np.eye(feat_rank), prec) + signal @ signal.T
+        gram += 0.1 * perturbation @ perturbation.T / (feat_rank * g)
+        grams[u, :, :g, :, :g] = gram.reshape(feat_rank, g, feat_rank, g)
+        precs[u, :g, :g] = prec
+        kernel_invs[u, :g, :g] = kernel_inv
+
+        # reference: dense generalized eigh of the unpadded problem
+        post_prec = prec + kernel_inv / basis_prior_std**2
+        s, V = scipy.linalg.eigh(
+            gram - np.kron(np.eye(feat_rank), prec),
+            np.kron(np.eye(feat_rank), post_prec),
+        )
+        s, V = s[::-1][:rank], V[:, ::-1][:, :rank]
+        flip = np.sign(V[np.abs(V).argmax(axis=0), np.arange(rank)])
+        W = V * (flip * np.sqrt(s * wsums[u]))
+        expected.append(W.T.reshape(rank, feat_rank, g))
+
+    bases = forward_mixture._initialize_forward_bases(
+        grams=torch.asarray(grams, dtype=torch.float, device=device).view(n, dim, dim),
+        precs=torch.asarray(precs, dtype=torch.float, device=device),
+        wsums=torch.asarray(wsums, dtype=torch.float, device=device),
+        footprint_kernel_invs=torch.asarray(kernel_invs, dtype=torch.float, device=device),
+        basis_prior_std=basis_prior_std,
+        rank=rank,
+        gen=torch.Generator(device=device).manual_seed(0),
+        n_lanczos_iter=dim,
+    ).numpy(force=True)
+    assert bases.shape == (n, rank, feat_rank, max_footprint)
+    for u, g in enumerate(footprint_sizes):
+        scale = np.abs(expected[u]).max()
+        np.testing.assert_allclose(bases[u, :, :, :g], expected[u], rtol=1e-3, atol=1e-3 * scale)
+        np.testing.assert_allclose(bases[u, :, :, g:], 0.0, atol=1e-3 * scale)
 
 
 @pytest.mark.parametrize("link", ["single", "complete"])
