@@ -1,5 +1,21 @@
+"""Truncated Gaussian-Wishart process
+
+Inference in the model
+  l_n ~ pi
+  mu, W ~ Matern GP
+  observed part of spike_n(x) | l_n ~ N(mu[l_n](x), W[l_n](x) @ W[l_n](x).T + noise)
+with truncated expectation maximization.
+
+See mixture.py for most of the details of cross validation, fitting, et cetera. This
+file just holds stuff for the GP mixture itself. I'm calling it a forward model because
+it solves a Bayesian inverse problem where motion is modeled by reading out parameters
+at shifting positions (the forward operation from a latent geometry which plays the role
+of inducing points in a subset of regressors, weight-space type GP).
+"""
+
 import math
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self
 
@@ -7,6 +23,7 @@ import h5py
 import numpy as np
 import torch
 import torch.nn.functional as F
+from linear_operator.utils.lanczos import lanczos_tridiag
 from scipy.spatial import KDTree
 from torch import Tensor
 
@@ -35,12 +52,12 @@ from .clustering_features import StableWaveformFeatures
 from .mixture import (
     BadNumbersError,
     BaseMixtureModel,
-    BatchLocalLUTs,
     ComponentBlockData,
     ComponentBlockFitResult,
     DenseSpikeData,
     MixtureModelAndDatasets,
     NeighborhoodCovariance,
+    NeighborhoodGroups,
     NeighborhoodLUT,
     RobustnessStrategy,
     Scores,
@@ -222,6 +239,8 @@ class NeighborhoodMaternKernel(BModule):
         self.register_buffer("srgeom", srgeom)
         self.register_buffer("phase_bin_edges", phase_bin_edges)
         self.register_buffer("swkrigweights", swkrigweights)
+        _dots = _phase_edge_and_cross_dots(swkrigweights.mT, swkrigweights.mT)
+        self.register_buffer("deterp_prec", torch.cat(_dots, dim=1).flatten(2))
         self.register_buffer("srgeom_trunc_neighbs", srgeom_trunc_neighbs)
         self.register_buffer("registered_srgeom_ixs", registered_srgeom_ixs)
         self.register_buffer("drift_rgeom_ixs", drift_rgeom_ixs)
@@ -440,8 +459,9 @@ class ForwardLUTParams(BModule):
         self,
         signal_rank: int,
         n_lut: int,
-        whitened_probe_means: Tensor,
-        whitened_probe_bases: Tensor | None,
+        trunc_hats: Tensor,
+        mean_phase_edge_dots: Tensor,
+        mean_phase_cross_dots: Tensor,
         basis_mean_phase_edge_dots: Tensor | None,
         basis_mean_phase_cross_dots: Tensor | None,
         basis_phase_edge_dots: Tensor | None,
@@ -450,11 +470,12 @@ class ForwardLUTParams(BModule):
         super().__init__()
         self.signal_rank = signal_rank
         self.n_lut = n_lut
+        self.register_buffer("trunc_hats", trunc_hats, persistent=False)
         self.register_buffer(
-            "whitened_probe_means", whitened_probe_means, persistent=False
+            "mean_phase_edge_dots", mean_phase_edge_dots, persistent=False
         )
-        self.register_buffer_or_none(
-            "whitened_probe_bases", whitened_probe_bases, persistent=False
+        self.register_buffer(
+            "mean_phase_cross_dots", mean_phase_cross_dots, persistent=False
         )
         self.register_buffer_or_none(
             "basis_mean_phase_edge_dots", basis_mean_phase_edge_dots, persistent=False
@@ -481,12 +502,12 @@ class ForwardLUTParams(BModule):
     ):
         signal_rank = 0 if bases is None else bases.shape[1]
         n_srgeom = neighb_kernel.b.srgeom.shape[0]
-        _, n_phase_edges, max_probe_nc, _ = neighb_kernel.b.swkrigweights.shape
+        _, n_phase_edges, _, max_trunc = neighb_kernel.b.swkrigweights.shape
         self = cls._new_empty(
             unit_drift_lut.b.unit_ids.shape[0],
             signal_rank,
             n_phase_edges=n_phase_edges,
-            dim_obs=(means.shape[1] // n_srgeom) * max_probe_nc,
+            dim_trunc=(means.shape[1] // n_srgeom) * max_trunc,
             device=means.device,
             puff=puff,
         )
@@ -505,14 +526,21 @@ class ForwardLUTParams(BModule):
         self._resize_(unit_drift_lut.b.unit_ids.shape[0])
         for i0 in range(0, self.n_lut, batch_size):
             i1 = min(self.n_lut, i0 + batch_size)
-            _update_forward_lut_mean_batch(
+            whitened_probe_means = _update_forward_lut_mean_batch(
                 self, i0, i1, means, unit_drift_lut, neighb_kernel, drift_neighbs
             )
             if self.signal_rank == 0:
                 continue
             assert bases is not None
             _update_forward_lut_ppca_batch(
-                self, i0, i1, bases, unit_drift_lut, neighb_kernel, drift_neighbs
+                self,
+                i0,
+                i1,
+                bases,
+                whitened_probe_means,
+                unit_drift_lut,
+                neighb_kernel,
+                drift_neighbs,
             )
 
     @classmethod
@@ -521,7 +549,7 @@ class ForwardLUTParams(BModule):
         n_lut: int,
         signal_rank: int,
         n_phase_edges: int,
-        dim_obs: int,
+        dim_trunc: int,
         device: torch.device,
         puff=1.0,
     ) -> Self:
@@ -529,18 +557,18 @@ class ForwardLUTParams(BModule):
         E = n_phase_edges
         M = signal_rank
         if signal_rank:
-            wpb = torch.zeros((n0, E, M, dim_obs), device=device)
             bm_edge = torch.zeros((n0, E, M), device=device)
             bm_cross = torch.zeros((n0, E - 1, M), device=device)
             b_edge = torch.zeros((n0, E, M, M), device=device)
             b_cross = torch.zeros((n0, E - 1, M, M), device=device)
         else:
-            wpb = bm_edge = bm_cross = b_edge = b_cross = None
+            bm_edge = bm_cross = b_edge = b_cross = None
         self = cls(
             signal_rank=signal_rank,
             n_lut=n0,
-            whitened_probe_means=torch.zeros((n0, E, dim_obs), device=device),
-            whitened_probe_bases=wpb,
+            trunc_hats=torch.zeros((n0, M + 1, dim_trunc), device=device),
+            mean_phase_edge_dots=torch.zeros((n0, E), device=device),
+            mean_phase_cross_dots=torch.zeros((n0, E - 1), device=device),
             basis_mean_phase_edge_dots=bm_edge,
             basis_mean_phase_cross_dots=bm_cross,
             basis_phase_edge_dots=b_edge,
@@ -554,10 +582,9 @@ class ForwardLUTParams(BModule):
         if n_lut_new == self.n_lut:
             return
         self.n_lut = n_lut_new
-        names = ["whitened_probe_means"]
+        names = ["trunc_hats", "mean_phase_edge_dots", "mean_phase_cross_dots"]
         if self.signal_rank:
             names += [
-                "whitened_probe_bases",
                 "basis_mean_phase_edge_dots",
                 "basis_mean_phase_cross_dots",
                 "basis_phase_edge_dots",
@@ -581,7 +608,7 @@ def _update_forward_lut_mean_batch(
     unit_drift_lut: NeighborhoodLUT,
     neighb_kernel: NeighborhoodMaternKernel,
     drift_neighbs: DriftNeighborhoods,
-):
+) -> Tensor:
     """Update the rank 0 precomputed LUT params
 
     We need to read out new: predicted whitened means on the original probe based on
@@ -602,7 +629,11 @@ def _update_forward_lut_mean_batch(
     swkrigweights = neighb_kernel.b.swkrigweights[drift_neighbs.b.probe_neighb_ids[gg]]
     wpm = torch.einsum("nqdg,nrg->nqrd", swkrigweights, means_trunc)
     wpm = wpm.reshape(n, wpm.shape[1], -1)
-    lut_params.b.whitened_probe_means[i0:i1] = wpm
+    lut_params.b.trunc_hats[i0:i1, -1] = means_trunc.view(n, -1)
+    edge_dots, cross_dots = _phase_edge_and_cross_dots(wpm[:, :, None], wpm[:, :, None])
+    lut_params.b.mean_phase_edge_dots[i0:i1] = edge_dots[..., 0, 0]
+    lut_params.b.mean_phase_cross_dots[i0:i1] = cross_dots[..., 0, 0]
+    return wpm
 
 
 def _update_forward_lut_ppca_batch(
@@ -610,6 +641,7 @@ def _update_forward_lut_ppca_batch(
     i0: int,
     i1: int,
     bases: Tensor,
+    whitened_probe_means: Tensor,
     unit_drift_lut: NeighborhoodLUT,
     neighb_kernel: NeighborhoodMaternKernel,
     drift_neighbs: DriftNeighborhoods,
@@ -629,11 +661,11 @@ def _update_forward_lut_ppca_batch(
     swkrigweights = neighb_kernel.b.swkrigweights[drift_neighbs.b.probe_neighb_ids[gg]]
     wpb = torch.einsum("nqdg,nmrg->nqmrd", swkrigweights, bases_trunc)
     wpb = wpb.reshape(n, wpb.shape[1], M, -1)
-    assert lut_params.whitened_probe_bases is not None
-    lut_params.b.whitened_probe_bases[i0:i1] = wpb
+    lut_params.b.trunc_hats[i0:i1, :M] = bases_trunc.view(n, M, -1)
 
-    wpm = lut_params.b.whitened_probe_means[i0:i1, :, None]
-    edge_dots, cross_dots = _phase_edge_and_cross_dots(wpb, wpm)
+    edge_dots, cross_dots = _phase_edge_and_cross_dots(
+        wpb, whitened_probe_means[:, :, None]
+    )
     lut_params.b.basis_mean_phase_edge_dots[i0:i1] = edge_dots[..., 0]
     lut_params.b.basis_mean_phase_cross_dots[i0:i1] = cross_dots[..., 0]
     edge_dots, cross_dots = _phase_edge_and_cross_dots(wpb, wpb)
@@ -656,12 +688,19 @@ class UnitFootprints(BModule):
         footprint_mask: Tensor,
         unit_srgeom_footprint: Tensor,
         trunc_footprint_ixs: Tensor,
+        kernel_chol: Tensor,
+        kernel_inv: Tensor,
     ):
         super().__init__()
-        assert footprint_mask.shape[0] == unit_srgeom_footprint.shape[0]
+        n_units, max_footprint = unit_srgeom_footprint.shape
+        assert footprint_mask.shape[0] == n_units
+        assert kernel_chol.shape == (n_units, max_footprint, max_footprint)
+        assert kernel_inv.shape == kernel_chol.shape
         self.register_buffer("footprint_mask", footprint_mask)
         self.register_buffer("unit_srgeom_footprint", unit_srgeom_footprint)
         self.register_buffer("trunc_footprint_ixs", trunc_footprint_ixs)
+        self.register_buffer("kernel_chol", kernel_chol)
+        self.register_buffer("kernel_inv", kernel_inv)
 
     @classmethod
     def from_lut(
@@ -698,13 +737,36 @@ class UnitFootprints(BModule):
 
         if previous is None:
             changed = torch.ones(n_units, dtype=torch.bool, device=device)
+            kernel_chol = torch.linalg.cholesky(
+                _footprint_kernel(neighb_kernel, footprint)
+            )
+            kernel_inv = torch.cholesky_inverse(kernel_chol)
         else:
             assert previous.b.footprint_mask.shape == footprint_mask.shape
             changed = (footprint_mask != previous.b.footprint_mask).any(dim=1)
+            shared_footprint = min(max_footprint, previous.b.kernel_chol.shape[1])
+            kernel_chol = torch.eye(
+                max_footprint, dtype=previous.b.kernel_chol.dtype, device=device
+            ).repeat(n_units, 1, 1)
+            kernel_inv = kernel_chol.clone()
+            kernel_chol[:, :shared_footprint, :shared_footprint] = (
+                previous.b.kernel_chol[:, :shared_footprint, :shared_footprint]
+            )
+            kernel_inv[:, :shared_footprint, :shared_footprint] = previous.b.kernel_inv[
+                :, :shared_footprint, :shared_footprint
+            ]
+            (changed_ixs,) = changed.nonzero(as_tuple=True)
+            changed_chol = torch.linalg.cholesky(
+                _footprint_kernel(neighb_kernel, footprint[changed_ixs])
+            )
+            kernel_chol[changed_ixs] = changed_chol
+            kernel_inv[changed_ixs] = torch.cholesky_inverse(changed_chol)
         footprints = cls(
             footprint_mask=footprint_mask,
             unit_srgeom_footprint=footprint,
             trunc_footprint_ixs=trunc_footprint_ixs,
+            kernel_chol=kernel_chol,
+            kernel_inv=kernel_inv,
         )
         return footprints, changed
 
@@ -717,13 +779,27 @@ class UnitFootprints(BModule):
         footprint_mask[blank] = False
         footprint = self.b.unit_srgeom_footprint[old_unit_ids]
         footprint[blank] = n_srgeom
+        eye = torch.eye(
+            footprint.shape[1], dtype=self.b.kernel_chol.dtype, device=footprint.device
+        )
+        kernel_chol = self.b.kernel_chol[old_unit_ids]
+        kernel_chol[blank] = eye
+        kernel_inv = self.b.kernel_inv[old_unit_ids]
+        kernel_inv[blank] = eye
         return self.__class__(
             footprint_mask=footprint_mask,
             unit_srgeom_footprint=footprint,
             trunc_footprint_ixs=self.b.trunc_footprint_ixs,
+            kernel_chol=kernel_chol,
+            kernel_inv=kernel_inv,
         )
 
-    def set_unit_footprint_(self, unit_ids: Tensor, footprint_masks: Tensor):
+    def set_unit_footprint_(
+        self,
+        unit_ids: Tensor,
+        footprint_masks: Tensor,
+        neighb_kernel: NeighborhoodMaternKernel,
+    ):
         footprint_mask = self.b.footprint_mask
         assert footprint_masks.shape[1] == footprint_mask.shape[1]
         footprint_mask[unit_ids.to(footprint_mask.device)] = footprint_masks
@@ -736,6 +812,9 @@ class UnitFootprints(BModule):
         )
         footprint = footprint.sort(dim=1).values[:, :max_footprint]
         self.set_buffer("unit_srgeom_footprint", footprint)
+        kernel_chol = torch.linalg.cholesky(_footprint_kernel(neighb_kernel, footprint))
+        self.set_buffer("kernel_chol", kernel_chol)
+        self.set_buffer("kernel_inv", torch.cholesky_inverse(kernel_chol))
 
 
 def _footprint_kernel(
@@ -908,7 +987,11 @@ class ForwardMixtureModel(BaseMixtureModel):
         )
 
     def change_rank(
-        self, new_signal_rank: int, train_data: TruncatedSpikeData, train_scores: Scores
+        self,
+        new_signal_rank: int,
+        train_data: TruncatedSpikeData,
+        train_scores: Scores,
+        basis_batch_size: int = 128,
     ):
         assert self.noise is not None
         assert self.signal_rank == 0
@@ -923,24 +1006,35 @@ class ForwardMixtureModel(BaseMixtureModel):
         )
         labels = labels_from_scores_(train_scores)
         units = labels.unique()
-        for k in units[units >= 0].tolist():
-            kdata = train_data.dense_slice_by_unit(k, gen=self.rg, labels=labels)
-            assert kdata is not None
-            assert kdata.drift_neighb_ids is not None
-            assert kdata.drift_phases is not None
-            assert (train_scores.candidates[kdata.indices, 0] == k).all()
-            bases_k = self._initialize_forward_unit_bases(
-                unit_id=k,
-                whitenedx=kdata.whitenedx,
-                drift_neighb_ids=kdata.drift_neighb_ids,
-                drift_phases=kdata.drift_phases,
-                weights=train_scores.responsibilities[kdata.indices, 0],
+        for batch_unit_ids in units[units >= 0].split(basis_batch_size):
+            grams, precs, wsums = [], [], []
+            for k in batch_unit_ids.tolist():
+                kdata = train_data.dense_slice_by_unit(k, gen=self.rg, labels=labels)
+                assert kdata is not None
+                assert kdata.drift_neighb_ids is not None
+                assert kdata.drift_phases is not None
+                assert (train_scores.candidates[kdata.indices, 0] == k).all()
+                weights = train_scores.responsibilities[kdata.indices, 0]
+                gram, prec = self._unit_basis_moments(
+                    unit_id=k,
+                    whitenedx=kdata.whitenedx,
+                    drift_neighb_ids=kdata.drift_neighb_ids,
+                    drift_phases=kdata.drift_phases,
+                    weights=weights,
+                )
+                grams.append(gram)
+                precs.append(prec)
+                wsums.append(weights.sum())
+            footprint_bases[batch_unit_ids] = self._initialize_footprint_bases(
+                unit_ids=batch_unit_ids,
+                grams=torch.stack(grams),
+                precs=torch.stack(precs),
+                wsums=torch.stack(wsums),
                 rank=new_signal_rank,
             )
-            footprint_bases[k, :, :, : bases_k.shape[2]] = bases_k
         self._set_footprint_bases_(footprint_bases)
 
-    def _initialize_forward_unit_bases(
+    def _unit_basis_moments(
         self,
         *,
         unit_id: int,
@@ -948,11 +1042,10 @@ class ForwardMixtureModel(BaseMixtureModel):
         drift_neighb_ids: Tensor,
         drift_phases: Tensor,
         weights: Tensor,
-        rank: int,
-    ) -> Tensor:
+    ) -> tuple[Tensor, Tensor]:
         assert self.footprints is not None
         assert self.lut_params is not None
-        gram, prec = _unit_basis_moments(
+        return _unit_basis_moments(
             whitenedx=whitenedx,
             drift_neighb_ids=drift_neighb_ids,
             drift_phases=drift_phases,
@@ -964,18 +1057,25 @@ class ForwardMixtureModel(BaseMixtureModel):
             neighb_kernel=self.neighb_kernel,
             drift_neighbs=self.drift_neighbs,
         )
-        g = prec.shape[0]
-        footprint = self.footprints.b.unit_srgeom_footprint[unit_id, :g]
-        footprint_kernel_chol = torch.linalg.cholesky(
-            _footprint_kernel(self.neighb_kernel, footprint[None])
-        )
+
+    def _initialize_footprint_bases(
+        self,
+        *,
+        unit_ids: Tensor,
+        grams: Tensor,
+        precs: Tensor,
+        wsums: Tensor,
+        rank: int,
+    ) -> Tensor:
+        assert self.footprints is not None
         return _initialize_forward_bases(
-            gram=gram,
-            prec=prec,
-            wsum=weights.sum(),
-            footprint_kernel_inv=torch.cholesky_inverse(footprint_kernel_chol)[0],
+            grams=grams,
+            precs=precs,
+            wsums=wsums,
+            footprint_kernel_invs=self.footprints.b.kernel_inv[unit_ids],
             basis_prior_std=self.fp.basis_prior_std,
             rank=rank,
+            gen=torch.Generator(device=grams.device).manual_seed(0),
         )
 
     def _set_footprint_bases_(self, footprint_bases: Tensor):
@@ -1135,6 +1235,22 @@ class ForwardMixtureModel(BaseMixtureModel):
                 self.unit_drift_lut,
             )
 
+    def _batch_deterpedx(self, batch: SpikeDataBatch) -> Tensor:
+        if batch.deterpedx is None:
+            assert batch.probe_neighb_ids is not None
+            assert batch.drift_phases is not None
+            phase_bin, phase_bin_offset = self.neighb_kernel.drift_phase_bins(
+                batch.drift_phases
+            )
+            batch.deterpedx = _deterpolate(
+                batch.whitenedx,
+                probe_neighb_ids=batch.probe_neighb_ids,
+                phase_bin=phase_bin,
+                phase_bin_offset=phase_bin_offset,
+                swkrigweights=self.neighb_kernel.b.swkrigweights,
+            )
+        return batch.deterpedx
+
     def score_batch(
         self,
         batch: SpikeDataBatch,
@@ -1159,6 +1275,7 @@ class ForwardMixtureModel(BaseMixtureModel):
         return _score_forward_batch(
             candidates=batch.candidates,
             drift_neighb_ids=batch.drift_neighb_ids,
+            neighb_groups=batch.neighb_groups,
             probe_neighb_ids=batch.probe_neighb_ids,
             phase_bin=phase_bin,
             phase_bin_offset=phase_bin_offset,
@@ -1169,6 +1286,7 @@ class ForwardMixtureModel(BaseMixtureModel):
             noise_log_prop=self.b.noise_log_prop,
             lut_params=self.lut_params,
             unit_drift_lut=self.unit_drift_lut,
+            deterpedx=self._batch_deterpedx(batch),
             lik_const=self.neighb_cov.b.lik_const,
             fixed_responsibilities=fixed_responsibilities,
             skip_responsibility=skip_responsibility,
@@ -1187,22 +1305,20 @@ class ForwardMixtureModel(BaseMixtureModel):
         scores: Scores,
         *,
         scands: SparseCandidates | None = None,
-        local_luts: BatchLocalLUTs | None = None,
         allow_blanks: bool = False,
     ):
         assert self.lut_params is not None
         assert batch.drift_neighb_ids is not None
         assert scores.responsibilities is not None
         if scands is None:
-            [(scands, local_luts)] = _sparse_candidate_batches(
+            [scands] = _sparse_candidate_batches(
                 scores.candidates,
                 batch.drift_neighb_ids,
                 self.unit_drift_lut,
                 batch_size=scores.candidates.shape[0],
+                batch_neighb_groups=[batch.neighb_groups],
                 allow_blanks=allow_blanks,
             )
-        else:
-            assert local_luts is not None
         if self.p.robust_strategy == "huber":
             assert scores.duties is not None
             mstep_weights = scores.duties
@@ -1216,10 +1332,10 @@ class ForwardMixtureModel(BaseMixtureModel):
             scores=scores,
             mstep_weights=mstep_weights,
             scands=scands,
-            local_luts=local_luts,
+            deterpedx=self._batch_deterpedx(batch),
             lut_params=self.lut_params,
+            unit_drift_lut=self.unit_drift_lut,
             neighb_kernel=self.neighb_kernel,
-            drift_neighbs=self.drift_neighbs,
         )
 
     def m_step(
@@ -1297,6 +1413,7 @@ class ForwardMixtureModel(BaseMixtureModel):
         total_log_proportions: Tensor,
         noise_log_prop: Tensor | float = -torch.inf,
         fix_responsibilities: bool | None = None,
+        basis_batch_size: int = 128,
     ) -> ComponentBlockFitResult:
         assert self.noise is not None
         n_blocks, max_block_units = data.block_unit_ids.shape
@@ -1357,7 +1474,7 @@ class ForwardMixtureModel(BaseMixtureModel):
         )
 
         stats = model._empty_stats(skip_noise=True)
-        for batch, scands, local_luts in model._block_batches(data):
+        for batch, scands in model._block_batches(data):
             bresp = responsibilities[batch.batch]
             scores = Scores(
                 log_liks=bresp,
@@ -1365,9 +1482,7 @@ class ForwardMixtureModel(BaseMixtureModel):
                 candidates=batch.candidates,
                 duties=None,
             )
-            model.estep_stats_batch_(
-                stats, batch, scores, scands=scands, local_luts=local_luts
-            )
+            model.estep_stats_batch_(stats, batch, scores, scands=scands)
         model.m_step(stats, skip_proportions=True)
         model.update_lut(model.lut)
         del stats
@@ -1382,23 +1497,43 @@ class ForwardMixtureModel(BaseMixtureModel):
                     model.footprints.b.unit_srgeom_footprint.shape[1],
                 )
             )
-            for b in range(n_blocks):
-                in_block = data.block_slice(b)
-                for j, k in enumerate(data.block_unit_ids[b].tolist()):
-                    if k < 0:
-                        continue
+            block_ixs, block_unit_ixs = (data.block_unit_ids >= 0).nonzero(
+                as_tuple=True
+            )
+            unit_ids = data.block_unit_ids[block_ixs, block_unit_ixs]
+            block_ixs = block_ixs.tolist()
+            block_unit_ixs = block_unit_ixs.tolist()
+            for i0 in range(0, len(block_ixs), basis_batch_size):
+                i1 = i0 + basis_batch_size
+                grams, precs, wsums = [], [], []
+                for b, j, k in zip(
+                    block_ixs[i0:i1],
+                    block_unit_ixs[i0:i1],
+                    unit_ids[i0:i1].tolist(),
+                    strict=True,
+                ):
+                    in_block = data.block_slice(b)
                     resp_k = responsibilities[in_block, j]
                     (in_k,) = (resp_k > 0).nonzero(as_tuple=True)
                     spike_ixs = in_k + in_block.start
-                    bases_k = model._initialize_forward_unit_bases(
+                    weights = resp_k[in_k]
+                    gram, prec = model._unit_basis_moments(
                         unit_id=k,
                         whitenedx=data.data.whitenedx[spike_ixs],
                         drift_neighb_ids=data.data.drift_neighb_ids[spike_ixs],  # ty: ignore[not-subscriptable]
                         drift_phases=data.data.drift_phases[spike_ixs],  # ty: ignore[not-subscriptable]
-                        weights=resp_k[in_k],
-                        rank=self.signal_rank,
+                        weights=weights,
                     )
-                    footprint_bases[k, :, :, : bases_k.shape[2]] = bases_k
+                    grams.append(gram)
+                    precs.append(prec)
+                    wsums.append(weights.sum())
+                footprint_bases[unit_ids[i0:i1]] = model._initialize_footprint_bases(
+                    unit_ids=unit_ids[i0:i1],
+                    grams=torch.stack(grams),
+                    precs=torch.stack(precs),
+                    wsums=torch.stack(wsums),
+                    rank=self.signal_rank,
+                )
             model._set_footprint_bases_(footprint_bases)
 
         responsibilities, block_elbos = model.dense_em(
@@ -1432,7 +1567,7 @@ class ForwardMixtureModel(BaseMixtureModel):
         assert self.footprints is not None
         return _forward_unit_log_priors(
             footprint_params=self._footprint_parameters(),
-            footprint=self.footprints.b.unit_srgeom_footprint,
+            footprints=self.footprints,
             neighb_kernel=self.neighb_kernel,
             mean_prior_std=self.fp.mean_prior_std,
             basis_prior_std=self.fp.basis_prior_std,
@@ -1440,7 +1575,7 @@ class ForwardMixtureModel(BaseMixtureModel):
 
     def _block_batches(
         self, data: ComponentBlockData
-    ) -> list[tuple[SpikeDataBatch, SparseCandidates, BatchLocalLUTs]]:
+    ) -> list[tuple[SpikeDataBatch, SparseCandidates]]:
         assert data.data.drift_neighb_ids is not None
         return data.to_batches(
             self.lut,
@@ -1487,7 +1622,9 @@ class ForwardMixtureModel(BaseMixtureModel):
 
     def _set_unit_footprint_(self, unit_ids: Tensor, footprint_masks: Tensor):
         assert self.footprints is not None
-        self.footprints.set_unit_footprint_(unit_ids, footprint_masks)
+        self.footprints.set_unit_footprint_(
+            unit_ids, footprint_masks, self.neighb_kernel
+        )
 
     def _footprint_parameters(self) -> Tensor:
         assert self.footprints is not None
@@ -1587,6 +1724,7 @@ def _score_forward_batch(
     *,
     candidates: Tensor,
     drift_neighb_ids: Tensor,
+    neighb_groups: NeighborhoodGroups,
     probe_neighb_ids: Tensor,
     phase_bin: Tensor,
     phase_bin_offset: Tensor,
@@ -1597,6 +1735,7 @@ def _score_forward_batch(
     noise_log_prop: Tensor,
     lut_params: ForwardLUTParams,
     unit_drift_lut: NeighborhoodLUT,
+    deterpedx: Tensor,
     lik_const: Tensor,
     robust_strategy: RobustnessStrategy,
     scands: SparseCandidates | None = None,
@@ -1616,15 +1755,28 @@ def _score_forward_batch(
             candidates,
             drift_neighb_ids,
             unit_drift_lut,
+            neighb_groups=neighb_groups,
             static_size=static_size,
             allow_blanks=allow_blanks,
         )
 
+    # data terms are products of deterpedx and trunc_hats by lut group
+    neighb_group_lut_ixs = scands.neighb_group_lut_ixs.clamp(max=lut_params.n_lut - 1)
+    neighb_group_hats = lut_params.b.trunc_hats[neighb_group_lut_ixs]
+    if force_rank0:
+        neighb_group_hats = neighb_group_hats[:, :, -1:]
+    data_terms = neighb_groups.data_terms(deterpedx, neighb_group_hats)[
+        scands.spike_ixs, scands.group_lut_positions
+    ]
+    del neighb_group_hats
+    whitenedx_normsq = whitenedx.square().sum(dim=1)
+
     probe_ixs = probe_neighb_ids[scands.spike_ixs]
     if lut_params.signal_rank and not force_rank0:
-        assert lut_params.whitened_probe_bases is not None
         sparse_lls, sparse_weights = _calc_loglik_forward_ppca(
-            whitenedx=whitenedx,
+            basis_data_terms=data_terms[:, :-1],
+            mean_data_terms=data_terms[:, -1],
+            whitenedx_normsq=whitenedx_normsq,
             log_proportions=log_proportions,
             spike_ixs=scands.spike_ixs,
             lut_ixs=scands.lut_ixs,
@@ -1633,8 +1785,8 @@ def _score_forward_batch(
             phase_bin=phase_bin,
             phase_bin_offset=phase_bin_offset,
             lik_const=lik_const,
-            whitened_probe_means=lut_params.b.whitened_probe_means,
-            whitened_probe_bases=lut_params.b.whitened_probe_bases,
+            mean_phase_edge_dots=lut_params.b.mean_phase_edge_dots,
+            mean_phase_cross_dots=lut_params.b.mean_phase_cross_dots,
             basis_mean_phase_edge_dots=lut_params.b.basis_mean_phase_edge_dots,
             basis_mean_phase_cross_dots=lut_params.b.basis_mean_phase_cross_dots,
             basis_phase_edge_dots=lut_params.b.basis_phase_edge_dots,
@@ -1643,7 +1795,8 @@ def _score_forward_batch(
         )
     else:
         sparse_lls, sparse_weights = _calc_loglik_forward_rank0(
-            whitenedx=whitenedx,
+            mean_data_terms=data_terms[:, -1],
+            whitenedx_normsq=whitenedx_normsq,
             log_proportions=log_proportions,
             spike_ixs=scands.spike_ixs,
             lut_ixs=scands.lut_ixs,
@@ -1652,10 +1805,11 @@ def _score_forward_batch(
             phase_bin=phase_bin,
             phase_bin_offset=phase_bin_offset,
             lik_const=lik_const,
-            whitened_probe_means=lut_params.b.whitened_probe_means,
+            mean_phase_edge_dots=lut_params.b.mean_phase_edge_dots,
+            mean_phase_cross_dots=lut_params.b.mean_phase_cross_dots,
             huber_k=None,
         )
-    del probe_ixs
+    del probe_ixs, data_terms
 
     return _scores_from_sparse_log_liks(
         sparse_lls=sparse_lls,
@@ -1699,24 +1853,35 @@ def _lerp_phase_dots(
     return lerp_dots
 
 
+def _deterpolate(
+    whitenedx: Tensor,
+    *,
+    probe_neighb_ids: Tensor,
+    phase_bin: Tensor,
+    phase_bin_offset: Tensor,
+    swkrigweights: Tensor,
+) -> Tensor:
+    lerp_swkrigweights = _lerp_phase(
+        swkrigweights, probe_neighb_ids, phase_bin, phase_bin_offset[:, None, None]
+    )
+    n, max_probe_nc, _ = lerp_swkrigweights.shape
+    deterpedx = whitenedx.view(n, -1, max_probe_nc).bmm(lerp_swkrigweights)
+    return deterpedx.view(n, -1)
+
+
 @torch_compiler(fullgraph=False)
 def _forward_woodbury_terms(
     *,
-    whitenedxsp: Tensor,
+    basis_data_terms: Tensor,
     lut_ixs: Tensor,
     phase_bin: Tensor,
     phase_bin_offset: Tensor,
-    whitened_probe_bases: Tensor,
     basis_mean_phase_edge_dots: Tensor,
     basis_mean_phase_cross_dots: Tensor,
     basis_phase_edge_dots: Tensor,
     basis_phase_cross_dots: Tensor,
 ) -> tuple[Tensor, Tensor]:
     """Handle lerping needed to get each spike/unit's capacitance Cholesky and whitened resid-basis product."""
-    lerp_basis = _lerp_phase(
-        whitened_probe_bases, lut_ixs, phase_bin, phase_bin_offset[:, None, None]
-    )
-    basis_x_dots = lerp_basis.bmm(whitenedxsp[:, :, None])[:, :, 0]
     basis_mean_dots = _lerp_phase_dots(
         basis_mean_phase_edge_dots,
         basis_mean_phase_cross_dots,
@@ -1732,7 +1897,7 @@ def _forward_woodbury_terms(
         phase_bin_offset[:, None, None],
     )
 
-    basis_resid_dots = basis_x_dots.sub_(basis_mean_dots)
+    basis_resid_dots = basis_data_terms - basis_mean_dots
     cap = basis_dots
     cap.diagonal(dim1=-2, dim2=-1).add_(1.0)
     cap_chol, _ = torch.linalg.cholesky_ex(cap)
@@ -1748,11 +1913,12 @@ def _forward_woodbury_terms(
 #         = (x' - m)' [I - V' cap^-1 V] (x' - m),     cap = I_M + VV' = LL'
 #         = |x' - m|^2 - |L^-1 V (x' - m)|^2
 #
-# |x' - m|^2 is residnormsq.
-#
 # below, basis_resid_dots computes V(x' - m) = Vx' - Vm:
 #  - Vm can be read out from the phase edge and cross dots after phase-lerping.
-#  - Vx' is basis_x_dots of _forward_woodbury_terms
+#  - Vx' is basis_data_terms of _forward_woodbury_terms
+#
+# |x' - m|^2 is computed by |x'|^2 - 2 m'x' + |m|^2 using whitened_normxsq,
+# mean_data_terms, lerp phase dots
 #
 # The log|cap|=log|I+V'V| term is computed from cholesky diag in the ppca model.
 #
@@ -1764,7 +1930,8 @@ def _forward_woodbury_terms(
 @torch_compiler(fullgraph=False)
 def _calc_loglik_forward_rank0(
     *,
-    whitenedx: Tensor,
+    mean_data_terms: Tensor,
+    whitenedx_normsq: Tensor,
     log_proportions: Tensor,
     spike_ixs: Tensor,
     lut_ixs: Tensor,
@@ -1773,14 +1940,17 @@ def _calc_loglik_forward_rank0(
     phase_bin: Tensor,
     phase_bin_offset: Tensor,
     lik_const: Tensor,
-    whitened_probe_means: Tensor,
+    mean_phase_edge_dots: Tensor,
+    mean_phase_cross_dots: Tensor,
     huber_k: Tensor | None,
 ) -> tuple[Tensor, Tensor | None]:
     q = phase_bin[spike_ixs]
     t = phase_bin_offset[spike_ixs]
-    lerp_mean = _lerp_phase(whitened_probe_means, lut_ixs, q, t[:, None])
-    resid = whitenedx[spike_ixs].sub_(lerp_mean)
-    ll = resid.square_().sum(dim=1)
+    mean_dots = _lerp_phase_dots(
+        mean_phase_edge_dots, mean_phase_cross_dots, lut_ixs, q, t
+    )
+    ll = whitenedx_normsq[spike_ixs] - 2.0 * mean_data_terms
+    ll += mean_dots
     if huber_k is None:
         weight = None
     else:
@@ -1794,7 +1964,9 @@ def _calc_loglik_forward_rank0(
 @torch_compiler(fullgraph=False)
 def _calc_loglik_forward_ppca(
     *,
-    whitenedx: Tensor,
+    basis_data_terms: Tensor,
+    mean_data_terms: Tensor,
+    whitenedx_normsq: Tensor,
     log_proportions: Tensor,
     spike_ixs: Tensor,
     lut_ixs: Tensor,
@@ -1803,8 +1975,8 @@ def _calc_loglik_forward_ppca(
     phase_bin: Tensor,
     phase_bin_offset: Tensor,
     lik_const: Tensor,
-    whitened_probe_means: Tensor,
-    whitened_probe_bases: Tensor,
+    mean_phase_edge_dots: Tensor,
+    mean_phase_cross_dots: Tensor,
     basis_mean_phase_edge_dots: Tensor,
     basis_mean_phase_cross_dots: Tensor,
     basis_phase_edge_dots: Tensor,
@@ -1813,22 +1985,21 @@ def _calc_loglik_forward_ppca(
 ) -> tuple[Tensor, Tensor | None]:
     q = phase_bin[spike_ixs]
     t = phase_bin_offset[spike_ixs]
-    whitenedxsp = whitenedx[spike_ixs]
     basis_resid_dots, cap_chol = _forward_woodbury_terms(
-        whitenedxsp=whitenedxsp,
+        basis_data_terms=basis_data_terms,
         lut_ixs=lut_ixs,
         phase_bin=q,
         phase_bin_offset=t,
-        whitened_probe_bases=whitened_probe_bases,
         basis_mean_phase_edge_dots=basis_mean_phase_edge_dots,
         basis_mean_phase_cross_dots=basis_mean_phase_cross_dots,
         basis_phase_edge_dots=basis_phase_edge_dots,
         basis_phase_cross_dots=basis_phase_cross_dots,
     )
-    lerp_mean = _lerp_phase(whitened_probe_means, lut_ixs, q, t[:, None])
-    resid = whitenedxsp.sub_(lerp_mean)
-    del whitenedxsp
-    residnormsq = resid.square_().sum(dim=1)
+    mean_dots = _lerp_phase_dots(
+        mean_phase_edge_dots, mean_phase_cross_dots, lut_ixs, q, t
+    )
+    residnormsq = whitenedx_normsq[spike_ixs] - 2.0 * mean_data_terms
+    residnormsq += mean_dots
     z = torch.linalg.solve_triangular(
         cap_chol, basis_resid_dots[:, :, None], upper=False
     )[:, :, 0]
@@ -1851,10 +2022,10 @@ def _stat_pass_forward_batch_(
     scores: Scores,
     mstep_weights: Tensor | None,
     scands: SparseCandidates,
-    local_luts: BatchLocalLUTs,
+    deterpedx: Tensor,
     lut_params: ForwardLUTParams,
+    unit_drift_lut: NeighborhoodLUT,
     neighb_kernel: NeighborhoodMaternKernel,
-    drift_neighbs: DriftNeighborhoods,
 ):
     assert batch.drift_phases is not None
     responsibilities = scores.responsibilities
@@ -1881,13 +2052,17 @@ def _stat_pass_forward_batch_(
     q = phase_bin[scands.spike_ixs]
     t = phase_bin_offset[scands.spike_ixs]
     if lut_params.signal_rank:
-        assert lut_params.whitened_probe_bases is not None
+        neighb_group_lut_ixs = scands.neighb_group_lut_ixs.clamp(
+            max=lut_params.n_lut - 1
+        )
+        basis_data_terms = batch.neighb_groups.data_terms(
+            deterpedx, lut_params.b.trunc_hats[neighb_group_lut_ixs][:, :, :-1]
+        )[scands.spike_ixs, scands.group_lut_positions]
         basis_resid_dots, cap_chol = _forward_woodbury_terms(
-            whitenedxsp=batch.whitenedx[scands.spike_ixs],
+            basis_data_terms=basis_data_terms,
             lut_ixs=scands.lut_ixs,
             phase_bin=q,
             phase_bin_offset=t,
-            whitened_probe_bases=lut_params.b.whitened_probe_bases,
             basis_mean_phase_edge_dots=lut_params.b.basis_mean_phase_edge_dots,
             basis_mean_phase_cross_dots=lut_params.b.basis_mean_phase_cross_dots,
             basis_phase_edge_dots=lut_params.b.basis_phase_edge_dots,
@@ -1928,64 +2103,42 @@ def _stat_pass_forward_batch_(
 
     _accumulate_forward_R_(
         stats.R,
-        whitenedx=batch.whitenedx,
+        neighb_groups=batch.neighb_groups,
+        scands=scands,
         coefficients=coefficients,
-        spike_ixs=scands.spike_ixs,
-        phase_bin=q,
-        phase_bin_offset=t,
-        batch_local_lut_ixs=local_luts.batch_local_lut_ixs,
-        batch_local_lut_unit_ids=local_luts.unit_ids,
-        batch_local_swkrigweights=neighb_kernel.b.swkrigweights[
-            drift_neighbs.b.probe_neighb_ids[local_luts.neighb_ids]
-        ],
-        batch_local_srgeom_trunc_neighbs=neighb_kernel.b.srgeom_trunc_neighbs[
-            local_luts.neighb_ids
-        ],
+        deterpedx=deterpedx,
+        unit_drift_lut=unit_drift_lut,
+        srgeom_trunc_neighbs=neighb_kernel.b.srgeom_trunc_neighbs,
     )
 
 
 def _accumulate_forward_R_(  # noqa: N802
     R: Tensor,
     *,
-    whitenedx: Tensor,
+    neighb_groups: NeighborhoodGroups,
+    scands: SparseCandidates,
     coefficients: Tensor,
-    spike_ixs: Tensor,
-    phase_bin: Tensor,
-    phase_bin_offset: Tensor,
-    batch_local_lut_ixs: Tensor,
-    batch_local_lut_unit_ids: Tensor,
-    batch_local_swkrigweights: Tensor,
-    batch_local_srgeom_trunc_neighbs: Tensor,
+    deterpedx: Tensor,
+    unit_drift_lut: NeighborhoodLUT,
+    srgeom_trunc_neighbs: Tensor,
 ):
-    n = whitenedx.shape[0]
-    n_luts, n_phase_edges, max_probe_nc, max_trunc = batch_local_swkrigweights.shape
+    n = deterpedx.shape[0]
     hat_dim = coefficients.shape[1]
-    feat_rank = whitenedx.shape[1] // max_probe_nc
-    hat_ix = torch.arange(hat_dim, device=whitenedx.device)
-    t = phase_bin_offset[:, None]
-    S = whitenedx.new_zeros((n_luts, n_phase_edges, hat_dim, n))
-    bix_ = batch_local_lut_ixs[:, None]
-    pix_ = phase_bin[:, None]
-    hix_ = hat_ix[None, :]
-    six_ = spike_ixs[:, None]
-    S.index_put_((bix_, pix_, hix_, six_), coefficients * (1.0 - t))
-    S.index_put_((bix_, pix_ + 1, hix_, six_), coefficients * t)
-    edge_sums = S.view(n_luts * n_phase_edges * hat_dim, n) @ whitenedx
-    del S
-    edge_sums = edge_sums.view(n_luts, n_phase_edges, hat_dim * feat_rank, max_probe_nc)
-    deterped = (edge_sums @ batch_local_swkrigweights).sum(dim=1)
-    deterped = deterped.view(n_luts, hat_dim, feat_rank, max_trunc)
-
-    R_ixs = torch.add(
-        batch_local_srgeom_trunc_neighbs,
-        batch_local_lut_unit_ids[:, None],
-        alpha=R.shape[1],
+    group_lut_coefficients = coefficients.new_zeros(
+        (n, scands.neighb_group_lut_ixs.shape[1], hat_dim)
     )
-    R.flatten(0, 1).index_add_(
-        0,
-        R_ixs.view(-1),
-        deterped.permute(0, 3, 1, 2).reshape(-1, hat_dim, feat_rank),
-    )
+    group_lut_coefficients[scands.spike_ixs, scands.group_lut_positions] = coefficients
+    group_lut_unit_ids = unit_drift_lut.b.unit_ids[
+        scands.neighb_group_lut_ixs.clamp(max=unit_drift_lut.b.unit_ids.shape[0] - 1)
+    ]
+    R_sums = neighb_groups.R_sums(group_lut_coefficients, deterpedx)
+    R_ixs = R.shape[1] * group_lut_unit_ids[:, :, None]
+    R_ixs = R_ixs + srgeom_trunc_neighbs[neighb_groups.neighb_ids][:, None, :]
+    n_groups, max_group_nlut, max_trunc = R_ixs.shape
+    feat_rank = deterpedx.shape[1] // max_trunc
+    R_sums = R_sums.view(n_groups, max_group_nlut, hat_dim, feat_rank, max_trunc)
+    R_sums = R_sums.permute(0, 1, 4, 2, 3).reshape(-1, hat_dim, feat_rank)
+    R.flatten(0, 1).index_add_(0, R_ixs.view(-1), R_sums)
 
 
 def _assemble_forward_L(  # noqa: N802
@@ -2018,44 +2171,49 @@ def _assemble_forward_L(  # noqa: N802
     small_N_correction = stats.N[unit_ids].clamp(max=1.0)
     N = stats.N[unit_ids].clamp(min=1.0)
     Nlut_N = (stats.Nlut[entries] / N[entry_units]).to(stats.Ulut_lerp_edge.dtype)
-    Ulut_lerp = torch.cat(
-        [stats.Ulut_lerp_edge[entries], stats.Ulut_lerp_cross[entries]], dim=1
+    hat_triu_i0, hat_triu_i1 = torch.triu_indices(
+        hat_dim, hat_dim, device=footprint.device
     )
-    Ulut_lerp = Ulut_lerp.flatten(2).mul_(Nlut_N[:, None, None])
+    n_hat_triu_blocks = hat_triu_i0.shape[0]
+    Ulut_triu = torch.cat(
+        [stats.Ulut_lerp_edge[entries], stats.Ulut_lerp_cross[entries]], dim=1
+    )[:, :, hat_triu_i0, hat_triu_i1]
+    Ulut_triu.mul_(Nlut_N[:, None, None])
 
     # deterp noise precisions
     probe_ids = drift_neighbs.b.probe_neighb_ids[unit_drift_lut.b.neighb_ids[entries]]
-    uniq_probe_ids, probe_ixs = torch.unique(probe_ids, return_inverse=True)
-    del probe_ids
-    swkrigweights = neighb_kernel.b.swkrigweights[uniq_probe_ids].mT
-    deterp_prec = torch.cat(
-        _phase_edge_and_cross_dots(swkrigweights, swkrigweights), dim=1
-    ).flatten(2)
-    del swkrigweights
 
     # L is the coefficient matrix for the main solve
     # ordinary TMM could just use the "U" matrix for this, but here we also have
     # a spatial operator to deal with, which enters the system by drift neighborhood
     # on that neighborhood's srgeom truncation set
-    hat_ix = torch.arange(hat_dim, device=footprint.device)
-    L = stats.Ulut_lerp_edge.new_zeros(n_units * (hat_dim * nfootpad) ** 2)
+    assert n_units * n_hat_triu_blocks * nfootpad**2 < 2**31
+    entry_units = entry_units.int()
+    trunc_footprint_ixs = trunc_footprint_ixs.int()
+    L = stats.Ulut_lerp_edge.new_zeros(n_units * n_hat_triu_blocks * nfootpad**2)
     for i0 in range(0, entry_units.shape[0], batch_size):
         i1 = min(entry_units.shape[0], i0 + batch_size)
-        blocks = Ulut_lerp[i0:i1].mT @ deterp_prec[probe_ixs[i0:i1]]
+        blocks = Ulut_triu[i0:i1].mT @ neighb_kernel.b.deterp_prec[probe_ids[i0:i1]]
         trunc_ixs = trunc_footprint_ixs[i0:i1]
-        L_ixs = entry_units[i0:i1, None, None, None, None] * hat_dim
-        L_ixs = L_ixs + hat_ix[:, None, None, None]
-        L_ixs = L_ixs * nfootpad + trunc_ixs[:, None, None, :, None]
-        L_ixs = L_ixs * hat_dim + hat_ix[:, None, None]
-        L_ixs = L_ixs * nfootpad + trunc_ixs[:, None, None, None, :]
+        L_ixs = entry_units[i0:i1, None, None, None] * n_hat_triu_blocks
+        L_ixs = (
+            L_ixs
+            + torch.arange(n_hat_triu_blocks, dtype=L_ixs.dtype, device=L_ixs.device)[
+                :, None, None
+            ]
+        )
+        L_ixs = L_ixs * nfootpad + trunc_ixs[:, None, :, None]
+        L_ixs = L_ixs * nfootpad + trunc_ixs[:, None, None, :]
         L.index_add_(0, L_ixs.view(-1), blocks.view(-1))
-    L = L.view(n_units, hat_dim, nfootpad, hat_dim, nfootpad)
-    L = L[:, :, :-1, :, :-1]
+    L_triu = L.view(n_units, n_hat_triu_blocks, nfootpad, nfootpad)[:, :, :-1, :-1]
+    L = L.new_empty((n_units, hat_dim, nfoot, hat_dim, nfoot))
+    L[:, hat_triu_i1, :, hat_triu_i0] = L_triu.mT.transpose(0, 1)
+    L[:, hat_triu_i0, :, hat_triu_i1] = L_triu.transpose(0, 1)
+    del L_triu
 
     # prior term
-    footprint_kernel_inv = torch.cholesky_inverse(
-        torch.linalg.cholesky(_footprint_kernel(neighb_kernel, footprint))
-    ).to(L.dtype)
+    footprint_kernel_inv = footprints.b.kernel_inv[unit_ids][:, :nfoot, :nfoot]
+    footprint_kernel_inv = footprint_kernel_inv.to(L.dtype)
     prior_var = N.new_full((hat_dim,), basis_prior_std**2)
     prior_var[-1] = mean_prior_std**2
     for h in range(hat_dim):
@@ -2100,26 +2258,19 @@ def _solve_forward_ecm(
 def _forward_unit_log_priors(
     *,
     footprint_params: Tensor,
-    footprint: Tensor,
+    footprints: UnitFootprints,
     neighb_kernel: NeighborhoodMaternKernel,
     mean_prior_std: float,
     basis_prior_std: float,
-    batch_size: int = 64,
 ) -> Tensor:
-    n_units, hat_dim, _, feat_rank = footprint_params.shape
+    n_units, hat_dim, max_footprint, feat_rank = footprint_params.shape
+    assert footprints.b.kernel_chol.shape == (n_units, max_footprint, max_footprint)
     n_srgeom = neighb_kernel.b.srgeom.shape[0]
-    quad = footprint_params.new_zeros((n_units, hat_dim), dtype=torch.float64)
-    for u0 in range(0, n_units, batch_size):
-        u1 = min(n_units, u0 + batch_size)
-        nfoot = int((footprint[u0:u1] < n_srgeom).sum(dim=1).max())
-        chol = torch.linalg.cholesky(
-            _footprint_kernel(neighb_kernel, footprint[u0:u1, :nfoot])
-        )
-        x = footprint_params[u0:u1, :, :nfoot].double().permute(0, 2, 1, 3)
-        x = x.reshape(u1 - u0, nfoot, hat_dim * feat_rank)
-        z = torch.linalg.solve_triangular(chol, x, upper=False)
-        quad[u0:u1] = z.square().sum(dim=1).view(u1 - u0, hat_dim, feat_rank).sum(dim=2)
-        del chol, x, z
+    x = footprint_params.double().permute(0, 2, 1, 3)
+    x = x.reshape(n_units, max_footprint, hat_dim * feat_rank)
+    z = torch.linalg.solve_triangular(footprints.b.kernel_chol, x, upper=False)
+    quad = z.square().sum(dim=1).view(n_units, hat_dim, feat_rank).sum(dim=2)
+    del x, z
     prior_var = quad.new_full((hat_dim,), basis_prior_std**2)
     prior_var[-1] = mean_prior_std**2
     log_prior = quad / prior_var
@@ -2200,9 +2351,6 @@ def _unit_basis_moments(
     lut_ixs = unit_drift_lut.b.lut[unit_id, drift_neighb_ids]
     assert (lut_ixs < lut_params.n_lut).all()
     phase_bin, phase_bin_offset = neighb_kernel.drift_phase_bins(drift_phases)
-    lerp_mean = _lerp_phase(
-        lut_params.b.whitened_probe_means, lut_ixs, phase_bin, phase_bin_offset[:, None]
-    )
     probe_ixs = drift_neighbs.b.probe_neighb_ids[drift_neighb_ids]
     lerp_swkrigweights = _lerp_phase(
         neighb_kernel.b.swkrigweights,
@@ -2210,15 +2358,18 @@ def _unit_basis_moments(
         phase_bin,
         phase_bin_offset[:, None, None],
     )
-    n, max_probe_nc, _ = lerp_swkrigweights.shape
-    resid = (whitenedx - lerp_mean).view(n, -1, max_probe_nc)
-    deterped_residuals = resid.bmm(lerp_swkrigweights)
+    n, max_probe_nc, max_trunc = lerp_swkrigweights.shape
+    deterped_residuals = whitenedx.view(n, -1, max_probe_nc).bmm(lerp_swkrigweights)
     spike_deterp_prec = lerp_swkrigweights.mT.bmm(lerp_swkrigweights)
-    del resid, lerp_swkrigweights
+    del lerp_swkrigweights
+    # deterped resids is (whitenedx - mean A')A, impl whitenedx A - mean A'A
+    # A'A is spike_dterp_prec, the mean is the last guy in trunc_hats
+    trunc_means = lut_params.b.trunc_hats[lut_ixs, -1].view(n, -1, max_trunc)
+    deterped_residuals -= trunc_means.bmm(spike_deterp_prec)
+    del trunc_means
 
     trunc_footprint_ixs = footprints.b.trunc_footprint_ixs[lut_ixs]
     max_footprint = footprints.b.unit_srgeom_footprint.shape[1]
-    g = int(footprints.b.footprint_mask[unit_id].sum())
     feat_rank = deterped_residuals.shape[1]
     deterped_residuals = deterped_residuals.new_zeros(
         (n, feat_rank, max_footprint + 1)
@@ -2227,7 +2378,9 @@ def _unit_basis_moments(
         trunc_footprint_ixs[:, None, :].expand_as(deterped_residuals),
         deterped_residuals,
     )
-    deterped_residuals = deterped_residuals[:, :, :g].reshape(n, feat_rank * g)
+    deterped_residuals = deterped_residuals[:, :, :max_footprint].reshape(
+        n, feat_rank * max_footprint
+    )
     gram = (deterped_residuals * weights[:, None]).T @ deterped_residuals
 
     prec = deterped_residuals.new_zeros(((max_footprint + 1) ** 2,))
@@ -2241,62 +2394,78 @@ def _unit_basis_moments(
         prec_ixs.view(-1),
         (spike_deterp_prec * weights[:, None, None]).view(-1),
     )
-    prec = prec.view(max_footprint + 1, max_footprint + 1)[:g, :g]
+    prec = prec.view(max_footprint + 1, max_footprint + 1)[
+        :max_footprint, :max_footprint
+    ]
     return gram, prec
 
 
 def _initialize_forward_bases(
     *,
-    gram: Tensor,
-    prec: Tensor,
-    wsum: Tensor,
-    footprint_kernel_inv: Tensor,
+    grams: Tensor,
+    precs: Tensor,
+    wsums: Tensor,
+    footprint_kernel_invs: Tensor,
     basis_prior_std: float,
     rank: int,
+    gen: torch.Generator,
+    n_lanczos_iter: int = 48,
     eps: float = 1e-5,
-    prec_rtol: float = 1e-8,
 ) -> Tensor:
     """Initialize bases with a GEVP
 
     This solves a PPCA-like problem on "deterpolated" residuals with a ridge term
-    from the Matern prior.
-
-    For numerical reasons, the problem is solved in the numerical range of "prec",
-    and that range is done on CPU because torch float32 eigh is weird.
+    from the Matern prior. Using a Lanczos approach lets us batch this solve over
+    units. There's a little eigh after that to grab the actual basis subspace.
+    _basis_gevp_matmul is a vectrick matmul (kron structure). This is quite fast
+    compared to other possible impls!
     """
-    g = prec.shape[0]
-    feat_rank = gram.shape[0] // g
-    assert gram.shape == (feat_rank * g, feat_rank * g)
-    dtype = gram.dtype
-    prec = prec.double()
+    n, max_footprint, _ = precs.shape
+    dim = grams.shape[1]
+    feat_rank = dim // max_footprint
+    assert grams.shape == (n, feat_rank * max_footprint, feat_rank * max_footprint)
+    dtype = grams.dtype
     # gevp rhs: deterped noise prec plus prior basis prec
-    post_prec = prec + footprint_kernel_inv.double() / basis_prior_std**2
+    post_prec = precs.double() + footprint_kernel_invs.double() / basis_prior_std**2
     post_prec_chol = torch.linalg.cholesky(post_prec)
-    prec_eigvals, prec_eigvecs = torch.linalg.eigh(prec.cpu())
-    prec_range = prec_eigvecs[:, prec_eigvals > prec_rtol * prec_eigvals[-1]]
-    prec_range = prec_range.to(prec.device)
-    whitened_range_basis = torch.linalg.qr(
-        torch.linalg.solve_triangular(post_prec_chol, prec_range, upper=False)
-    ).Q
-    range_whitener = torch.linalg.solve_triangular(
-        post_prec_chol.mT, whitened_range_basis, upper=True
-    ).mT
-    gram = torch.einsum(
-        "ij,ajbk,lk->aibl",
-        range_whitener,
-        gram.double().view(feat_rank, g, feat_rank, g),
-        range_whitener,
+    eye_foot = torch.eye(max_footprint, dtype=post_prec.dtype, device=post_prec.device)
+    whitener = torch.linalg.solve_triangular(
+        post_prec_chol, eye_foot.expand_as(post_prec), upper=False
     )
-    gram.diagonal(dim1=0, dim2=2).sub_(
-        (range_whitener @ prec @ range_whitener.T)[:, :, None]
+    lanczos_basis, lanczos_tridiag_mat = lanczos_tridiag(
+        partial(
+            _basis_gevp_mm,
+            whitener=whitener.to(dtype),
+            grams=grams,
+            precs=precs.to(dtype),
+        ),
+        max_iter=n_lanczos_iter,
+        dtype=dtype,
+        device=grams.device,
+        matrix_shape=(dim, dim),
+        batch_shape=torch.Size([n]),
+        init_vecs=torch.randn(
+            (n, dim, 1), dtype=dtype, device=grams.device, generator=gen
+        ),
     )
-    s, V = torch.linalg.eigh(gram.flatten(0, 1).flatten(1, 2).float())
-    s = s[-rank:].flip(0).double().clamp_(min=eps)
-    V = V[:, -rank:].flip(1).double().view(feat_rank, -1, rank)
-    V = torch.einsum("ij,aik->ajk", range_whitener, V).reshape(feat_rank * g, rank)
-    flip = V.gather(0, V.abs().argmax(dim=0, keepdim=True)).sign()
-    W = V * (flip * s.sqrt() * wsum.double().sqrt())
-    return W.T.reshape(rank, feat_rank, g).to(dtype)
+    s, V = torch.linalg.eigh(lanczos_tridiag_mat)
+    s = s[:, -rank:].flip(1).double().clamp_(min=eps)
+    V = lanczos_basis.bmm(V[:, :, -rank:].flip(2)).double()
+    V = whitener.mT[:, None].matmul(V.view(n, feat_rank, max_footprint, rank))
+    V = V.view(n, dim, rank)
+    flip = V.gather(1, V.abs().argmax(dim=1, keepdim=True)).sign()
+    W = V * (flip * s[:, None, :].sqrt() * wsums.double().sqrt()[:, None, None])
+    return W.mT.reshape(n, rank, feat_rank, max_footprint).to(dtype)
+
+
+def _basis_gevp_mm(
+    rhs: Tensor, *, whitener: Tensor, grams: Tensor, precs: Tensor
+) -> Tensor:
+    n, max_footprint, _ = whitener.shape
+    unwhitened_rhs = whitener.mT.bmm(rhs.reshape(n, -1, max_footprint).mT)
+    out = grams.bmm(unwhitened_rhs.mT.reshape(n, -1, 1))
+    out = out.view(n, -1, max_footprint).mT - precs.bmm(unwhitened_rhs)
+    return whitener.bmm(out).mT.reshape(rhs.shape)
 
 
 @databag

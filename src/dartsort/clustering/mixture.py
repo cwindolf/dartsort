@@ -482,6 +482,26 @@ class NeighborhoodLUT(BModule):
         # everything else is n_lut (not -1)
         self.register_buffer("lut", lut)
 
+        n_lut = unit_ids.shape[0]
+        neighb_nlut = torch.bincount(neighb_ids, minlength=lut.shape[1])
+        neighb_sorted_lut_ixs = torch.argsort(neighb_ids, stable=True)
+        lut_neighb_positions = torch.empty_like(neighb_ids)
+        lut_neighb_positions[neighb_sorted_lut_ixs] = (
+            torch.arange(n_lut, device=neighb_ids.device)
+            - (neighb_nlut.cumsum(0) - neighb_nlut)[neighb_ids[neighb_sorted_lut_ixs]]
+        )
+        neighb_lut_ixs = neighb_ids.new_full(
+            (lut.shape[1], int(neighb_nlut.numpy(force=True).max(initial=1))), n_lut
+        )
+        neighb_lut_ixs[neighb_ids, lut_neighb_positions] = torch.arange(
+            n_lut, device=neighb_ids.device
+        )
+        # like a channel index, lut inds indexed by neighb padded with nlut
+        self.register_buffer("neighb_lut_ixs", neighb_lut_ixs, persistent=False)
+        self.register_buffer(
+            "lut_neighb_positions", lut_neighb_positions, persistent=False
+        )
+
     @classmethod
     def from_units_and_neighbs(
         cls, *, unit_ids: Tensor, neighb_ids: Tensor, n_units: int, n_neighbs: int
@@ -563,6 +583,8 @@ class LUTParams(BModule):
         wburyroot: Tensor | None,
         huber_k: Tensor | None,
         huber_2logzratio: Tensor | None,
+        Linvmuo_normsq: Tensor,
+        wburyroot_Linvmuo: Tensor | None,
     ):
         super().__init__()
         self.signal_rank = signal_rank
@@ -571,10 +593,14 @@ class LUTParams(BModule):
         self.register_buffer("Linvmuo", Linvmuo, persistent=False)
         self.register_buffer("CmoCooinvmuo", CmoCooinvmuo, persistent=False)
         self.register_buffer("constplogdet", constplogdet, persistent=False)
+        self.register_buffer("Linvmuo_normsq", Linvmuo_normsq, persistent=False)
         self.register_buffer_or_none("TWoCooinvsqrt", TWoCooinvsqrt, persistent=False)
         self.register_buffer_or_none("TWoCooinvmuo", TWoCooinvmuo, persistent=False)
         self.register_buffer_or_none("Tpad", Tpad, persistent=False)
         self.register_buffer_or_none("wburyroot", wburyroot, persistent=False)
+        self.register_buffer_or_none(
+            "wburyroot_Linvmuo", wburyroot_Linvmuo, persistent=False
+        )
         assert (huber_k is None) == (huber_2logzratio is None)
         self.register_buffer_or_none("huber_k", huber_k, persistent=False)
         self.register_buffer_or_none(
@@ -668,6 +694,8 @@ class LUTParams(BModule):
             wburyroot=romt,
             huber_k=huber_k,
             huber_2logzratio=huber_2logzratio,
+            Linvmuo_normsq=torch.zeros_like(sc, dtype=torch.double),
+            wburyroot_Linvmuo=None if r is None else torch.zeros_like(r),
         )
         if n0 != n_lut:
             self._resize_(n_lut)
@@ -683,11 +711,13 @@ class LUTParams(BModule):
         self.b.Linvmuo.resize_(n0, *self.b.Linvmuo.shape[1:])
         self.b.CmoCooinvmuo.resize_(n0, *self.b.CmoCooinvmuo.shape[1:])
         self.b.constplogdet.resize_(n0, *self.b.constplogdet.shape[1:])
+        self.b.Linvmuo_normsq.resize_(n0)
 
         self.b.muo.zero_()
         self.b.Linvmuo.zero_()
         self.b.CmoCooinvmuo.zero_()
         self.b.constplogdet.zero_()
+        self.b.Linvmuo_normsq.zero_()
 
         if not self.signal_rank:
             return
@@ -695,16 +725,19 @@ class LUTParams(BModule):
         assert self.TWoCooinvmuo is not None
         assert self.Tpad is not None
         assert self.wburyroot is not None
+        assert self.b.wburyroot_Linvmuo is not None
 
         self.b.TWoCooinvsqrt.resize_(n0, *self.b.TWoCooinvsqrt.shape[1:])
         self.b.TWoCooinvmuo.resize_(n0, *self.b.TWoCooinvmuo.shape[1:])
         self.b.Tpad.resize_(n0, *self.b.Tpad.shape[1:])
         self.b.wburyroot.resize_(n0, *self.b.wburyroot.shape[1:])
+        self.b.wburyroot_Linvmuo.resize_(n0, *self.b.wburyroot_Linvmuo.shape[1:])
 
         self.b.TWoCooinvsqrt.zero_()
         self.b.TWoCooinvmuo.zero_()
         self.b.Tpad.zero_()
         self.b.wburyroot.zero_()
+        self.b.wburyroot_Linvmuo.zero_()
 
     def check(self):
         muo_f = self.b.muo.isfinite().all()
@@ -1138,6 +1171,12 @@ class EMResult:
     elbos: list[float]
 
 
+def _ix_or_none(x: Sequence[Tensor] | None, ix: int) -> Tensor | None:
+    if x is None:
+        return None
+    return x[ix]
+
+
 def _slice_or_none(x: Tensor | None, indices: Tensor | slice) -> Tensor | None:
     if x is None:
         return None
@@ -1145,10 +1184,12 @@ def _slice_or_none(x: Tensor | None, indices: Tensor | slice) -> Tensor | None:
 
 
 def _htod_or_none(
-    x: Tensor | None, indices: Tensor | slice, device: torch.device
+    x: Tensor | None, indices: Tensor | slice | None, device: torch.device
 ) -> Tensor | None:
     if x is None:
         return None
+    if indices is None:
+        return x.to(device, non_blocking=True)
     return x[indices].to(device, non_blocking=True)
 
 
@@ -1164,10 +1205,90 @@ class SpikeFeatures:
 
 
 @databag
+class NeighborhoodGroups:
+    """Spike batch grouped by neighborhood, split into "tiles" for batched ops"""
+
+    neighb_ids: Tensor
+    tile_neighb_groups: Tensor
+    tile_spikes: Tensor
+    tile_valid: Tensor
+    spike_tiled_ixs: Tensor
+
+    @classmethod
+    def from_neighb_ids(
+        cls,
+        neighb_ids: np.ndarray,
+        *,
+        device: torch.device,
+        block_ids: np.ndarray | None = None,
+        tile_size: int = 128,
+    ) -> Self:
+        n = neighb_ids.shape[0]
+        assert n > 0
+        if block_ids is None:
+            neighb_order = np.argsort(neighb_ids, kind="stable")
+            group_starts = np.flatnonzero(np.diff(neighb_ids[neighb_order], prepend=-1))
+        else:
+            neighb_order = np.lexsort((neighb_ids, block_ids))
+            group_starts = np.flatnonzero(
+                np.logical_or(
+                    np.diff(neighb_ids[neighb_order], prepend=-1),
+                    np.diff(block_ids[neighb_order], prepend=-1),
+                )
+            )
+        group_ends = np.append(group_starts[1:], n)
+        group_ntiles = (group_ends - group_starts + tile_size - 1) // tile_size
+        group_first_tile_ixs = np.cumsum(group_ntiles) - group_ntiles
+        tile_neighb_groups = np.repeat(np.arange(group_starts.shape[0]), group_ntiles)
+        tile_starts = group_starts[tile_neighb_groups] + tile_size * (
+            np.arange(tile_neighb_groups.shape[0])
+            - group_first_tile_ixs[tile_neighb_groups]
+        )
+        tile_ends = np.minimum(tile_starts + tile_size, group_ends[tile_neighb_groups])
+        tile_neighb_order_ixs = tile_starts[:, None] + np.arange(tile_size)
+        tile_valid = tile_neighb_order_ixs < tile_ends[:, None]
+        tile_spikes = neighb_order[np.minimum(tile_neighb_order_ixs, n - 1)]
+        spike_tiled_ixs = np.empty_like(neighb_order)
+        spike_tiled_ixs[neighb_order] = np.flatnonzero(tile_valid)
+        return cls(
+            neighb_ids=torch.from_numpy(neighb_ids[neighb_order[group_starts]]).to(
+                device
+            ),
+            tile_neighb_groups=torch.from_numpy(tile_neighb_groups).to(device),
+            tile_spikes=torch.from_numpy(tile_spikes).to(device),
+            tile_valid=torch.from_numpy(tile_valid).to(device),
+            spike_tiled_ixs=torch.from_numpy(spike_tiled_ixs).to(device),
+        )
+
+    def data_terms(self, x: Tensor, neighb_group_hats: Tensor) -> Tensor:
+        n_groups, max_group_nlut, hat_dim, dim = neighb_group_hats.shape
+        assert n_groups == self.neighb_ids.shape[0]
+        tiled_x = x[self.tile_spikes]
+        tiled_hats = neighb_group_hats.reshape(n_groups, max_group_nlut * hat_dim, dim)[
+            self.tile_neighb_groups
+        ]
+        tiled_data_terms = tiled_x.bmm(tiled_hats.mT)
+        tiled_data_terms = tiled_data_terms.view(-1, max_group_nlut, hat_dim)
+        return tiled_data_terms[self.spike_tiled_ixs]
+
+    def R_sums(self, coefficients: Tensor, x: Tensor) -> Tensor:  # noqa: N802
+        n, max_group_nlut, hat_dim = coefficients.shape
+        tiled_coefficients = coefficients.view(n, max_group_nlut * hat_dim)
+        tiled_coefficients = tiled_coefficients[self.tile_spikes]
+        tiled_coefficients *= self.tile_valid[:, :, None]
+        tile_R_sums = tiled_coefficients.mT.bmm(x[self.tile_spikes])
+        n_groups = self.neighb_ids.shape[0]
+        R_sums = tile_R_sums.new_zeros((n_groups, *tile_R_sums.shape[1:]))
+        R_sums.index_add_(0, self.tile_neighb_groups, tile_R_sums)
+        return R_sums.view(n_groups, max_group_nlut, hat_dim, x.shape[1])
+
+
+@databag
 class SpikeDataBatch:
     """Yielded by data object .batches()
 
-    # x, CmoCooinvx are not needed for soft_assign/score, so they can be None.
+    x, CmoCooinvx are not needed for soft_assign/score, so they can be None.
+    deterpedx is forward model specific. "deterpolated" whitened x
     """
 
     batch: Tensor | slice | None
@@ -1182,30 +1303,8 @@ class SpikeDataBatch:
     drift_phases: Tensor | None
     candidate_count: int | None
     sample_weights: Tensor | None
-
-
-@databag
-class BatchLocalLUTs:
-    """Reindexed LUT indices to be sparse and starting at 0 in each batch."""
-
-    batch_local_lut_ixs: Tensor
-    unit_ids: Tensor
-    neighb_ids: Tensor
-
-    @classmethod
-    def from_local_lut_mask(
-        cls,
-        lut: "NeighborhoodLUT",
-        local_lut_mask: Tensor,
-        n_local_luts: int,
-        lut_ixs: Tensor,
-    ) -> Self:
-        global_lut_ixs = _nonzero_static(local_lut_mask, size=n_local_luts)[:, 0]
-        return cls(
-            batch_local_lut_ixs=local_lut_mask.cumsum(dim=0).sub_(1)[lut_ixs],
-            unit_ids=lut.b.unit_ids[global_lut_ixs],
-            neighb_ids=lut.b.neighb_ids[global_lut_ixs],
-        )
+    neighb_groups: NeighborhoodGroups
+    deterpedx: Tensor | None = None
 
 
 @databag
@@ -1224,6 +1323,8 @@ class SparseCandidates:
     unit_ixs: Tensor
     neighb_ixs: Tensor
     lut_ixs: Tensor
+    neighb_group_lut_ixs: Tensor
+    group_lut_positions: Tensor
 
     @classmethod
     def from_candidates_and_neighborhood_ids(
@@ -1232,8 +1333,10 @@ class SparseCandidates:
         neighborhood_ids: Tensor,
         lut: NeighborhoodLUT,
         *,
+        neighb_groups: NeighborhoodGroups,
         static_size: int | None,
         allow_blanks: bool = False,
+        neighb_group_units: Tensor | None = None,
     ) -> Self:
         cpos = candidates >= 0
         if pnoid and not allow_blanks:
@@ -1249,12 +1352,25 @@ class SparseCandidates:
         lut_ixs = lut.b.lut[unit_ixs, neighb_ixs]
         if pnoid:
             assert (lut_ixs < lut.b.unit_ids.shape[0]).all()
+        if neighb_group_units is None:
+            neighb_group_lut_ixs = lut.b.neighb_lut_ixs[neighb_groups.neighb_ids]
+            group_lut_positions = lut.b.lut_neighb_positions[lut_ixs]
+        else:
+            neighb_group_lut_ixs = lut.b.lut[
+                neighb_group_units.clamp(min=0), neighb_groups.neighb_ids[:, None]
+            ]
+            neighb_group_lut_ixs.masked_fill_(
+                neighb_group_units < 0, lut.b.unit_ids.shape[0]
+            )
+            group_lut_positions = candidate_ixs
         return cls(
             spike_ixs=spike_ixs,
             candidate_ixs=candidate_ixs,
             unit_ixs=unit_ixs,
             neighb_ixs=neighb_ixs,
             lut_ixs=lut_ixs,
+            neighb_group_lut_ixs=neighb_group_lut_ixs,
+            group_lut_positions=group_lut_positions,
         )
 
 
@@ -1264,22 +1380,17 @@ def _sparse_candidate_batches(
     lut: NeighborhoodLUT,
     batch_size: int,
     *,
+    batch_neighb_groups: Sequence[NeighborhoodGroups],
+    batch_neighb_group_units: Sequence[Tensor] | None = None,
     allow_blanks: bool = False,
-) -> list[tuple[SparseCandidates, BatchLocalLUTs]]:
+) -> list[SparseCandidates]:
     n = candidates.shape[0]
     batch_starts = range(0, n, batch_size)
-    n_lut = lut.b.unit_ids.shape[0]
     valid = candidates >= 0
-    candidate_lut_ixs = lut.b.lut[candidates.clamp(min=0), neighborhood_ids[:, None]]
-    candidate_lut_ixs = candidate_lut_ixs.where(valid, n_lut)
     batch_ids = torch.arange(n, device=candidates.device) // batch_size
-    local_lut_masks = valid.new_zeros((len(batch_starts), n_lut + 1))
-    local_lut_masks[batch_ids[:, None], candidate_lut_ixs] = True
-    local_lut_masks = local_lut_masks[:, :n_lut]
-    batch_counts = candidate_lut_ixs.new_zeros((2, len(batch_starts)))
-    batch_counts[0].index_add_(0, batch_ids, valid.sum(dim=1))
-    batch_counts[1] = local_lut_masks.sum(dim=1)
-    candidate_counts, local_lut_counts = batch_counts.tolist()
+    candidate_counts = batch_ids.new_zeros(len(batch_starts))
+    candidate_counts.index_add_(0, batch_ids, valid.sum(dim=1))
+    candidate_counts = candidate_counts.tolist()
 
     sparse_batches = []
     for b, i0 in enumerate(batch_starts):
@@ -1288,13 +1399,12 @@ def _sparse_candidate_batches(
             candidates[sl],
             neighborhood_ids[sl],
             lut,
+            neighb_groups=batch_neighb_groups[b],
             static_size=candidate_counts[b],
             allow_blanks=allow_blanks,
+            neighb_group_units=_ix_or_none(batch_neighb_group_units, b),
         )
-        local_luts = BatchLocalLUTs.from_local_lut_mask(
-            lut, local_lut_masks[b], local_lut_counts[b], scands.lut_ixs
-        )
-        sparse_batches.append((scands, local_luts))
+        sparse_batches.append(scands)
     return sparse_batches
 
 
@@ -1543,7 +1653,7 @@ class ComponentBlockData:
         *,
         sparse_lut: NeighborhoodLUT,
         sparse_neighb_ids: Tensor,
-    ) -> list[tuple[SpikeDataBatch, SparseCandidates, BatchLocalLUTs]]:
+    ) -> list[tuple[SpikeDataBatch, SparseCandidates]]:
         """Convert dense data to a batch, which means picking candidates.
 
         The candidates are all of the unit ids, so that each col of the candidates
@@ -1551,18 +1661,40 @@ class ComponentBlockData:
         all neighborhoods, so some of these will be -1s per the lut. But we can still
         think of each col as corresponding to a unit.
 
-        This is done by block, so candidates will match the block structure. Candidates
-        are returned sparsely along with batch-locally-reindexed LUTs.
+        This is done by block, so candidates will match the block structure.
+        Candidates are returned sparsely.
         """
         candidates = self.unit_candidates(lut)
         d = self.data
+        batch_starts = range(0, d.N, d.batch_size)
+        batch_neighb_groups = []
+        batch_neighb_group_units = []
+        for i0 in batch_starts:
+            sl = slice(i0, min(d.N, i0 + d.batch_size))
+            neighb_groups = NeighborhoodGroups.from_neighb_ids(
+                sparse_neighb_ids[sl].numpy(force=True),
+                device=self.block_ids.device,
+                block_ids=self.block_ids[sl].numpy(force=True),
+            )
+            neighb_group_block_ids = torch.empty_like(neighb_groups.neighb_ids)
+            neighb_group_block_ids[neighb_groups.tile_neighb_groups] = self.block_ids[
+                sl
+            ][neighb_groups.tile_spikes[:, 0]]
+            batch_neighb_groups.append(neighb_groups)
+            batch_neighb_group_units.append(self.block_unit_ids[neighb_group_block_ids])
         sparse_batches = _sparse_candidate_batches(
-            candidates, sparse_neighb_ids, sparse_lut, batch_size=d.batch_size
+            candidates,
+            sparse_neighb_ids,
+            sparse_lut,
+            batch_size=d.batch_size,
+            batch_neighb_groups=batch_neighb_groups,
+            batch_neighb_group_units=batch_neighb_group_units,
         )
 
         batches = []
-        batch_starts = range(0, d.N, d.batch_size)
-        for (scands, local_luts), i0 in zip(sparse_batches, batch_starts, strict=True):
+        for scands, neighb_groups, i0 in zip(
+            sparse_batches, batch_neighb_groups, batch_starts, strict=True
+        ):
             sl = slice(i0, min(d.N, i0 + d.batch_size))
             batch = SpikeDataBatch(
                 batch=sl,
@@ -1577,8 +1709,9 @@ class ComponentBlockData:
                 candidates=candidates[sl],
                 sample_weights=_slice_or_none(d.sample_weights, sl),
                 candidate_count=scands.spike_ixs.shape[0],
+                neighb_groups=neighb_groups,
             )
-            batches.append((batch, scands, local_luts))
+            batches.append((batch, scands))
         return batches
 
     def slice(self, indices: Tensor) -> Self:
@@ -2025,6 +2158,10 @@ class StreamingSpikeData(BatchedSpikeData):
             noise_neighb_ids = neighb_ids
         else:
             noise_neighb_ids = probe_neighb_ids
+        if drift_neighb_ids is None:
+            lut_neighb_ids = neighb_ids
+        else:
+            lut_neighb_ids = drift_neighb_ids
         x = _read_ix_maybe_mmap(self.x, spike_indices).to(self.device)
         wx, noise_loglik = _whiten_and_noise_score_batch(
             x=x, neighb_ids=noise_neighb_ids, neighb_cov=self.neighb_cov
@@ -2046,6 +2183,9 @@ class StreamingSpikeData(BatchedSpikeData):
             drift_neighb_ids=drift_neighb_ids,
             drift_phases=drift_phases,
             candidate_count=None,
+            neighb_groups=NeighborhoodGroups.from_neighb_ids(
+                lut_neighb_ids.numpy(force=True), device=self.device
+            ),
         )
 
     def full_proposal_view(self, un_adj_lut: NeighborhoodLUT):
@@ -2149,6 +2289,16 @@ class TruncatedSpikeData(BatchedSpikeData):
 
         n_batches = len(range(0, self.N, self.batch_size))
         self.batch_candidate_counts = torch.zeros(n_batches, dtype=torch.long)
+        if drift_neighb_ids is None:
+            lut_neighb_ids = self.stable_neighb_ids.numpy(force=True)
+        else:
+            lut_neighb_ids = drift_neighb_ids.numpy(force=True)
+        self.batch_neighb_groups = [
+            NeighborhoodGroups.from_neighb_ids(
+                lut_neighb_ids[i0 : i0 + self.batch_size], device=device
+            )
+            for i0 in range(0, self.N, self.batch_size)
+        ]
 
     def _update_sizes(self, n_candidates: int, n_search: int, n_explore: int):
         super()._update_sizes(n_candidates, n_search, n_explore)
@@ -2344,6 +2494,7 @@ class TruncatedSpikeData(BatchedSpikeData):
         self, spike_indices: Tensor | slice, batch_index: int | None = None
     ) -> SpikeDataBatch:
         assert self.candidates is not None
+        assert batch_index is not None
         candidates = self.candidates[spike_indices]
         f = self.features(spike_indices)
         return SpikeDataBatch(
@@ -2359,6 +2510,7 @@ class TruncatedSpikeData(BatchedSpikeData):
             drift_phases=f.drift_phases,
             sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             candidate_count=int(self.batch_candidate_counts[batch_index]),
+            neighb_groups=self.batch_neighb_groups[batch_index],
         )
 
     def features(self, spike_indices: Tensor | slice) -> SpikeFeatures:
@@ -2622,6 +2774,7 @@ class FullProposalDataView(BatchedSpikeData):
     def batch(
         self, spike_indices: Tensor | slice, batch_index: int | None = None
     ) -> SpikeDataBatch:
+        assert batch_index is not None
         neighb_ids = self.stable_neighb_ids[spike_indices]
         candidates = self.proposals[neighb_ids]
         f = self.data.features(spike_indices)
@@ -2638,6 +2791,7 @@ class FullProposalDataView(BatchedSpikeData):
             drift_phases=f.drift_phases,
             sample_weights=_slice_or_none(self.sample_weights, spike_indices),
             candidate_count=None,
+            neighb_groups=self.data.batch_neighb_groups[batch_index],
         )
 
 
@@ -2702,7 +2856,6 @@ class BaseMixtureModel(BModule):
         scores: Scores,
         *,
         scands: "SparseCandidates | None" = None,
-        local_luts: "BatchLocalLUTs | None" = None,
         allow_blanks: bool = False,
     ):
         raise NotImplementedError
@@ -2735,7 +2888,7 @@ class BaseMixtureModel(BModule):
 
     def _block_batches(
         self, data: "ComponentBlockData"
-    ) -> "list[tuple[SpikeDataBatch, SparseCandidates, BatchLocalLUTs]]":
+    ) -> "list[tuple[SpikeDataBatch, SparseCandidates]]":
         raise NotImplementedError
 
     def split_features(self, data: DenseSpikeData) -> tuple[Tensor, Tensor]:
@@ -3043,7 +3196,7 @@ class BaseMixtureModel(BModule):
             if check_elbo:
                 block_elbo_sums.zero_()
             stats = self._empty_stats(skip_noise=True)
-            for batch, scands, local_luts in batches:
+            for batch, scands in batches:
                 bresp = active_resp[batch.batch]
                 if not fix_responsibilities or check_elbo or mstep_weights_need_scores:
                     # compute log liks for convergence testing below
@@ -3080,7 +3233,6 @@ class BaseMixtureModel(BModule):
                     batch=batch,
                     scores=batch_scores,
                     scands=scands,
-                    local_luts=local_luts,
                 )
             if check_elbo:
                 block_elbo_sums.index_add_(0, unit_block_ids, self.unit_log_priors())
@@ -3160,7 +3312,7 @@ class BaseMixtureModel(BModule):
         skip_responsibility: bool = True,
     ) -> Scores:
         scores = []
-        for batch, scands, _ in self._block_batches(data):
+        for batch, scands in self._block_batches(data):
             batch_scores = self.score_batch(
                 batch=batch,
                 n_candidates=batch.candidates.shape[1],
@@ -4712,6 +4864,9 @@ class TruncatedMixtureModel(BaseMixtureModel):
             drift_neighb_ids=None,
             drift_phases=None,
             candidate_count=candidate_count,
+            neighb_groups=NeighborhoodGroups.from_neighb_ids(
+                neighborhood_ids.numpy(force=True), device=wx.device
+            ),
         )
         scores = self.score_batch(
             batch=batch, n_candidates=n_candidates, allow_blanks=True
@@ -4735,6 +4890,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
         return _score_batch(
             candidates=batch.candidates,
             neighborhood_ids=batch.stable_neighb_ids,
+            neighb_groups=batch.neighb_groups,
             n_candidates=n_candidates,
             whitenedx=batch.whitenedx,
             noise_logliks=batch.noise_logliks,
@@ -4759,7 +4915,6 @@ class TruncatedMixtureModel(BaseMixtureModel):
         scores: Scores,
         *,
         scands: SparseCandidates | None = None,
-        local_luts: BatchLocalLUTs | None = None,
         allow_blanks: bool = False,
     ):
         assert self.lut_params is not None
@@ -4767,15 +4922,14 @@ class TruncatedMixtureModel(BaseMixtureModel):
         assert batch.xt is not None
         assert scores.responsibilities is not None
         if scands is None:
-            [(scands, local_luts)] = _sparse_candidate_batches(
+            [scands] = _sparse_candidate_batches(
                 scores.candidates,
                 batch.stable_neighb_ids,
                 self.lut,
                 batch_size=scores.candidates.shape[0],
+                batch_neighb_groups=[batch.neighb_groups],
                 allow_blanks=allow_blanks,
             )
-        else:
-            assert local_luts is not None
         if self.p.robust_strategy == "huber":
             assert scores.duties is not None
             mstep_weights = scores.duties
@@ -4789,7 +4943,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
             scores=scores,
             mstep_weights=mstep_weights,
             scands=scands,
-            local_luts=local_luts,
+            lut=self.lut,
             neighb_cov=self.neighb_cov,
             lut_params=self.lut_params,
         )
@@ -4856,7 +5010,7 @@ class TruncatedMixtureModel(BaseMixtureModel):
 
     def _block_batches(
         self, data: ComponentBlockData
-    ) -> list[tuple[SpikeDataBatch, SparseCandidates, BatchLocalLUTs]]:
+    ) -> list[tuple[SpikeDataBatch, SparseCandidates]]:
         return data.to_batches(
             self.lut, sparse_lut=self.lut, sparse_neighb_ids=data.data.stable_neighb_ids
         )
@@ -5078,9 +5232,7 @@ def get_truncated_datasets(
         dense_slice_size_per_unit=refinement_cfg.n_spikes_fit,
         labels=labels[train_ixs].to(device=device),
         x=train_x,
-        sample_weights=None
-        if train_weights is None
-        else train_weights.to(device=device),
+        sample_weights=_htod_or_none(train_weights, None, device),
         neighborhoods=train_neighbs,
         neighb_cov=neighb_cov,
         neighb_overlap=refinement_cfg.neighb_overlap,
@@ -5122,9 +5274,7 @@ def get_truncated_datasets(
             explore_neighb_steps=0,
             x=val_x,
             neighborhoods=val_neighbs,
-            sample_weights=None
-            if val_weights is None
-            else val_weights.to(device=device),
+            sample_weights=_htod_or_none(val_weights, None, device),
             neighb_cov=neighb_cov,
             seed=rg,
             batch_size=refinement_cfg.eval_batch_size,
@@ -8514,6 +8664,7 @@ def _update_lut_mean_batch(
     Linvmuo = neighb_cov.b.temporal_whitener @ muo
     Linvmuo = Linvmuo.bmm(neighb_cov.b.spatial_whitener[nn].mT)
     lut_params.b.Linvmuo[i0:i1] = Linvmuo.view(n, -1)
+    lut_params.b.Linvmuo_normsq[i0:i1] = Linvmuo.view(n, -1).double().square().sum(dim=1)
     CmoCooinvmuo = muo.bmm(neighb_cov.b.spatial_regression[nn])
     lut_params.b.CmoCooinvmuo[i0:i1] = CmoCooinvmuo.view(n, -1)
 
@@ -8595,6 +8746,12 @@ def _update_lut_ppca_batch(
     # Woodbury root
     assert lut_params.wburyroot is not None
     torch.bmm(WoCooinvsqrt.mT, Linv.mT, out=lut_params.wburyroot[i0:i1])  # type: ignore  # ty: ignore[x]
+    assert lut_params.b.wburyroot_Linvmuo is not None
+    torch.bmm(
+        lut_params.b.wburyroot[i0:i1].mT,
+        Linvmuo,
+        out=lut_params.b.wburyroot_Linvmuo[i0:i1, :, None],
+    )
 
 
 # -- em math impls
@@ -8604,6 +8761,7 @@ def _score_batch(
     *,
     candidates: Tensor,
     neighborhood_ids: Tensor,
+    neighb_groups: NeighborhoodGroups,
     n_candidates: int,
     whitenedx: Tensor,
     noise_logliks: Tensor,
@@ -8629,34 +8787,50 @@ def _score_batch(
             candidates,
             neighborhood_ids,
             lut,
+            neighb_groups=neighb_groups,
             static_size=static_size,
             allow_blanks=allow_blanks,
         )
 
+    # data terms are products of whitenedx with the "hats" (stacked params)
+    neighb_group_lut_ixs = scands.neighb_group_lut_ixs.clamp(max=lut_params.n_lut - 1)
+    mean_data_terms = neighb_groups.data_terms(
+        whitenedx.double(),
+        lut_params.b.Linvmuo[neighb_group_lut_ixs][:, :, None].double(),
+    )[scands.spike_ixs, scands.group_lut_positions, 0]
+    whitenedx_normsq = whitenedx.double().square().sum(dim=1)
     if lut_params.signal_rank and not force_rank0:
+        assert lut_params.b.wburyroot is not None
+        assert lut_params.b.wburyroot_Linvmuo is not None
+        basis_data_terms = neighb_groups.data_terms(
+            whitenedx, lut_params.b.wburyroot[neighb_group_lut_ixs].mT
+        )[scands.spike_ixs, scands.group_lut_positions]
         sparse_lls, sparse_weights = _calc_loglik_ppca(
-            whitenedx=whitenedx,
+            basis_data_terms=basis_data_terms,
+            mean_data_terms=mean_data_terms,
+            whitenedx_normsq=whitenedx_normsq,
             log_proportions=log_proportions,
             spike_ixs=scands.spike_ixs,
             lut_ixs=scands.lut_ixs,
             unit_ixs=scands.unit_ixs,
             neighb_ixs=scands.neighb_ixs,
-            constplogdet=lut_params.constplogdet,
-            Linvmuo=lut_params.Linvmuo,
-            wburyroot=lut_params.wburyroot,
-            huber_k=lut_params.huber_k,
+            constplogdet=lut_params.b.constplogdet,
+            Linvmuo_normsq=lut_params.b.Linvmuo_normsq,
+            wburyroot_Linvmuo=lut_params.b.wburyroot_Linvmuo,
+            huber_k=lut_params.b.huber_k,
         )
     else:
         sparse_lls, sparse_weights = _calc_loglik_rank0(
-            whitenedx=whitenedx,
+            mean_data_terms=mean_data_terms,
+            whitenedx_normsq=whitenedx_normsq,
             log_proportions=log_proportions,
             spike_ixs=scands.spike_ixs,
             lut_ixs=scands.lut_ixs,
             unit_ixs=scands.unit_ixs,
             neighb_ixs=scands.neighb_ixs,
-            constplogdet=lut_params.constplogdet,
-            Linvmuo=lut_params.Linvmuo,
-            huber_k=lut_params.huber_k,
+            constplogdet=lut_params.b.constplogdet,
+            Linvmuo_normsq=lut_params.b.Linvmuo_normsq,
+            huber_k=lut_params.b.huber_k,
         )
     return _scores_from_sparse_log_liks(
         sparse_lls=sparse_lls,
@@ -8765,22 +8939,21 @@ def _scores_from_sparse_log_liks(
 #             = | A (x'-z') |^2.
 
 
-@torch_compiler(fullgraph=False)
 def _calc_loglik_rank0(
     *,
-    whitenedx: Tensor,
+    mean_data_terms: Tensor,
+    whitenedx_normsq: Tensor,
     log_proportions: Tensor,
     spike_ixs: Tensor,
     lut_ixs: Tensor,
     unit_ixs: Tensor,
     neighb_ixs: Tensor,
     constplogdet: Tensor,
-    Linvmuo: Tensor,
+    Linvmuo_normsq: Tensor,
     huber_k: Tensor | None,
 ) -> tuple[Tensor, Tensor | None]:
-    wdxz = whitenedx[spike_ixs]
-    wdxz -= Linvmuo[lut_ixs]
-    ll = wdxz.square_().sum(dim=1)
+    ll = whitenedx_normsq[spike_ixs] - 2.0 * mean_data_terms
+    ll = ll.add_(Linvmuo_normsq[lut_ixs]).float()
     if huber_k is None:
         weight = None
     else:
@@ -8791,25 +8964,25 @@ def _calc_loglik_rank0(
     return ll, weight
 
 
-@torch_compiler(fullgraph=False)
 def _calc_loglik_ppca(
     *,
-    whitenedx: Tensor,
+    basis_data_terms: Tensor,
+    mean_data_terms: Tensor,
+    whitenedx_normsq: Tensor,
     log_proportions: Tensor,
     spike_ixs: Tensor,
     lut_ixs: Tensor,
     unit_ixs: Tensor,
     neighb_ixs: Tensor,
     constplogdet: Tensor,
-    Linvmuo: Tensor,
-    wburyroot: Tensor,
+    Linvmuo_normsq: Tensor,
+    wburyroot_Linvmuo: Tensor,
     huber_k: Tensor | None,
 ) -> tuple[Tensor, Tensor | None]:
-    wdxz = whitenedx[spike_ixs]
-    wdxz -= Linvmuo[lut_ixs]
-
-    term_b = wdxz[:, None].bmm(wburyroot[lut_ixs])[:, 0]
-    term_a = wdxz.square_().sum(dim=1)
+    # term a needs double prec when computing |whitenedx - m|^2 by foil
+    term_a = whitenedx_normsq[spike_ixs] - 2.0 * mean_data_terms
+    term_a = term_a.add_(Linvmuo_normsq[lut_ixs]).float()
+    term_b = basis_data_terms - wburyroot_Linvmuo[lut_ixs]
     term_b = term_b.square_().sum(dim=1)
 
     ll = term_a.sub_(term_b)
@@ -8832,7 +9005,7 @@ def _stat_pass_batch_(
     scores: Scores,
     mstep_weights: Tensor | None,
     scands: SparseCandidates,
-    local_luts: BatchLocalLUTs,
+    lut: NeighborhoodLUT,
     neighb_cov: NeighborhoodCovariance,
     lut_params: LUTParams,
 ):
@@ -8871,15 +9044,15 @@ def _stat_pass_batch_(
         assert lut_params.TWoCooinvmuo is not None
         assert lut_params.Tpad is not None
         assert stats.Ulut is not None
-        whitenedxsp = batch.whitenedx[scands.spike_ixs]
-        TWoCooinvsqrt = lut_params.b.TWoCooinvsqrt[scands.lut_ixs]
-        TWoCooinvmuo = lut_params.b.TWoCooinvmuo[scands.lut_ixs]
+        neighb_group_lut_ixs = scands.neighb_group_lut_ixs.clamp(
+            max=lut_params.n_lut - 1
+        )
 
         # construct U-related stuff
-        ubar = TWoCooinvmuo[:, :, None].baddbmm(
-            TWoCooinvsqrt, whitenedxsp[:, :, None], beta=-1.0
-        )
-        ubar = ubar[:, :, 0]
+        ubar = batch.neighb_groups.data_terms(
+            batch.whitenedx, lut_params.b.TWoCooinvsqrt[neighb_group_lut_ixs]
+        )[scands.spike_ixs, scands.group_lut_positions]
+        ubar -= lut_params.b.TWoCooinvmuo[scands.lut_ixs]
         hatubar = F.pad(ubar, (0, 1), value=1.0)
         hatU = lut_params.b.Tpad[scands.lut_ixs]
 
@@ -8904,15 +9077,13 @@ def _stat_pass_batch_(
         coefficients = QWflat[:, None]
     _accumulate_R_(
         stats.R,
+        neighb_groups=batch.neighb_groups,
+        scands=scands,
+        coefficients=coefficients,
         xt=batch.xt,
         CmoCooinvx=batch.CmoCooinvx,
-        coefficients=coefficients,
-        spike_ixs=scands.spike_ixs,
-        batch_local_lut_ixs=local_luts.batch_local_lut_ixs,
-        batch_local_lut_unit_ids=local_luts.unit_ids,
-        batch_local_lut_neighb_ids=local_luts.neighb_ids,
-        neighb_cov_obs_ix=neighb_cov.b.obs_ix,
-        neighb_cov_miss_near_ix=neighb_cov.b.miss_near_ix,
+        lut=lut,
+        neighb_cov=neighb_cov,
     )
 
 
@@ -8940,46 +9111,37 @@ def _add_counts_(
     return Qflat, QWflat
 
 
-@torch_compiler(fullgraph=False)
-def _add_lut_blocks_(R: Tensor, S: Tensor, x: Tensor, R_ixs: Tensor) -> None:
-    n, nc, feat_rank = x.shape
-    n_luts, nc_ = R_ixs.shape
-    assert nc == nc_
-    hat_dim = S.shape[0] // n_luts
-    A = (S @ x.reshape(n, nc * feat_rank)).view(n_luts, hat_dim, nc, feat_rank)
-    A = A.transpose(1, 2).reshape(n_luts * nc, hat_dim, feat_rank)
-    R.index_add_(0, R_ixs.view(-1), A)
-
-
 def _accumulate_R_(  # noqa: N802
     R: Tensor,
     *,
+    neighb_groups: NeighborhoodGroups,
+    scands: SparseCandidates,
+    coefficients: Tensor,
     xt: Tensor,
     CmoCooinvx: Tensor,
-    coefficients: Tensor,
-    spike_ixs: Tensor,
-    batch_local_lut_ixs: Tensor,
-    batch_local_lut_unit_ids: Tensor,
-    batch_local_lut_neighb_ids: Tensor,
-    neighb_cov_obs_ix: Tensor,
-    neighb_cov_miss_near_ix: Tensor,
+    lut: NeighborhoodLUT,
+    neighb_cov: NeighborhoodCovariance,
 ):
-    n = xt.shape[0]
-    n_luts = batch_local_lut_unit_ids.shape[0]
+    n, _, feat_rank = xt.shape
     hat_dim = coefficients.shape[1]
-    hat_ix = torch.arange(hat_dim, device=xt.device)
-    S = xt.new_zeros((n_luts, hat_dim, n))
-    S.index_put_(
-        [batch_local_lut_ixs[:, None], hat_ix[None, :], spike_ixs[:, None]],
-        coefficients,
+    group_lut_coefficients = coefficients.new_zeros(
+        (n, scands.neighb_group_lut_ixs.shape[1], hat_dim)
     )
-    S = S.view(n_luts * hat_dim, n)
-
-    unit_offsets = R.shape[1] * batch_local_lut_unit_ids[:, None]
-    obs_ix = neighb_cov_obs_ix[batch_local_lut_neighb_ids]
-    miss_near_ix = neighb_cov_miss_near_ix[batch_local_lut_neighb_ids]
-    _add_lut_blocks_(R.flatten(0, 1), S, xt, unit_offsets + obs_ix)
-    _add_lut_blocks_(R.flatten(0, 1), S, CmoCooinvx, unit_offsets + miss_near_ix)
+    group_lut_coefficients[scands.spike_ixs, scands.group_lut_positions] = coefficients
+    group_lut_unit_ids = lut.b.unit_ids[
+        scands.neighb_group_lut_ixs.clamp(max=lut.b.unit_ids.shape[0] - 1)
+    ]
+    for x, chan_ix in (
+        (xt, neighb_cov.b.obs_ix),
+        (CmoCooinvx, neighb_cov.b.miss_near_ix),
+    ):
+        R_sums = neighb_groups.R_sums(group_lut_coefficients, x.reshape(n, -1))
+        R_ixs = R.shape[1] * group_lut_unit_ids[:, :, None]
+        R_ixs = R_ixs + chan_ix[neighb_groups.neighb_ids][:, None, :]
+        n_groups, max_group_nlut, n_chans = R_ixs.shape
+        R_sums = R_sums.view(n_groups, max_group_nlut, hat_dim, n_chans, feat_rank)
+        R_sums = R_sums.permute(0, 1, 3, 2, 4).reshape(-1, hat_dim, feat_rank)
+        R.flatten(0, 1).index_add_(0, R_ixs.view(-1), R_sums)
 
 
 def _add_spike_elbos_(

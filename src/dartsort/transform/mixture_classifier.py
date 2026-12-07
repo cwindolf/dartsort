@@ -516,6 +516,7 @@ class ForwardMixtureModelTransformer(BaseMixtureModelTransformer):
     def transform(self, waveforms, *, channels, **spike_data):
         from ..clustering.forward_mixture import ForwardMixtureModel
         from ..clustering.mixture import (
+            NeighborhoodGroups,
             SpikeDataBatch,
             _whiten_and_noise_score_batch,
             labels_from_scores_,
@@ -565,6 +566,9 @@ class ForwardMixtureModelTransformer(BaseMixtureModelTransformer):
             candidates=candidates,
             sample_weights=None,
             candidate_count=int(cand_count.item()),
+            neighb_groups=NeighborhoodGroups.from_neighb_ids(
+                drift_neighb_ids.numpy(force=True), device=whitenedx.device
+            ),
         )
         scores = model.score_batch(
             batch, n_candidates=self.n_candidates, allow_blanks=True
