@@ -644,9 +644,15 @@ class LUTParams(BModule):
         neighb_cov: NeighborhoodCovariance,
         lut: NeighborhoodLUT,
         batch_size=1024,
+        unit_ids: Tensor | None = None,
     ):
         self._resize_(lut.b.unit_ids.shape[0])
-        for i0 in range(0, self.n_lut, batch_size):
+        if unit_ids is None:
+            batch_starts = range(0, self.n_lut, batch_size)
+        else:
+            (lut_ixs,) = torch.isin(lut.b.unit_ids, unit_ids).nonzero(as_tuple=True)
+            batch_starts = (lut_ixs // batch_size).unique().mul_(batch_size).tolist()
+        for i0 in batch_starts:
             i1 = min(self.n_lut, i0 + batch_size)
             # nb, this initializes constplogdet with the noise part
             # the signal part is added (det lemma) below if nec
@@ -2914,6 +2920,9 @@ class BaseMixtureModel(BModule):
     ):
         raise NotImplementedError
 
+    def update_lut_params_(self, unit_ids: Tensor | None):
+        raise NotImplementedError
+
     def _bad_numbers_error(self, elb: float | None, stats=None):
         raise NotImplementedError
 
@@ -3237,7 +3246,7 @@ class BaseMixtureModel(BModule):
             if check_elbo:
                 block_elbo_sums.index_add_(0, unit_block_ids, self.unit_log_priors())
             self.m_step(stats, skip_proportions=True, active_units=active_units)
-            self.update_lut(self.lut)
+            self.update_lut_params_(active_units)
 
             if check_elbo:
                 block_elbo = block_elbo_sums.div(block_weights).cpu().numpy()
@@ -4972,6 +4981,12 @@ class TruncatedMixtureModel(BaseMixtureModel):
             )
         else:
             self.lut_params.update(self.b.means, self.b.bases, self.neighb_cov, lut)
+
+    def update_lut_params_(self, unit_ids: Tensor | None):
+        assert self.lut_params is not None
+        self.lut_params.update(
+            self.b.means, self.b.bases, self.neighb_cov, self.lut, unit_ids=unit_ids
+        )
 
     @property
     def centroids(self) -> Tensor:

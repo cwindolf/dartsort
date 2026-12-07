@@ -522,9 +522,17 @@ class ForwardLUTParams(BModule):
         drift_neighbs: DriftNeighborhoods,
         unit_drift_lut: NeighborhoodLUT,
         batch_size=256,
+        unit_ids: Tensor | None = None,
     ):
         self._resize_(unit_drift_lut.b.unit_ids.shape[0])
-        for i0 in range(0, self.n_lut, batch_size):
+        if unit_ids is None:
+            batch_starts = range(0, self.n_lut, batch_size)
+        else:
+            (lut_ixs,) = torch.isin(unit_drift_lut.b.unit_ids, unit_ids).nonzero(
+                as_tuple=True
+            )
+            batch_starts = (lut_ixs // batch_size).unique().mul_(batch_size).tolist()
+        for i0 in batch_starts:
             i1 = min(self.n_lut, i0 + batch_size)
             whitened_probe_means = _update_forward_lut_mean_batch(
                 self, i0, i1, means, unit_drift_lut, neighb_kernel, drift_neighbs
@@ -1234,6 +1242,17 @@ class ForwardMixtureModel(BaseMixtureModel):
                 self.drift_neighbs,
                 self.unit_drift_lut,
             )
+
+    def update_lut_params_(self, unit_ids: Tensor | None):
+        assert self.lut_params is not None
+        self.lut_params.update(
+            self.b.means,
+            self.b.bases,
+            self.neighb_kernel,
+            self.drift_neighbs,
+            self.unit_drift_lut,
+            unit_ids=unit_ids,
+        )
 
     def _batch_deterpedx(self, batch: SpikeDataBatch) -> Tensor:
         if batch.deterpedx is None:
