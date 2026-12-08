@@ -147,9 +147,16 @@ def preprocess(
     if output_dir is not None:
         json_path = ensure_path(output_dir) / json_filename
         if json_path.exists():
-            extractor = load(json_path, base_folder=json_path.parent)
-            assert isinstance(extractor, BaseRecording)
-            return extractor
+            try:
+                extractor = load(json_path, base_folder=json_path.parent)
+            except FileNotFoundError:
+                logger.info(
+                    "dartsort's saved recording json pointed to something nonexistent."
+                    "ignoring it and moving on."
+                )
+            else:
+                assert isinstance(extractor, BaseRecording)
+                return extractor
     else:
         json_path = None
 
