@@ -122,7 +122,14 @@ def precompute_displaced_registered_templates(
     """Use spikeinterface tools to turn templates on registered geom into
     precomputed drifting templates on the regular geom.
     """
-    from spikeinterface.generation.drift_tools import move_dense_templates
+    try:
+        from spikeinterface.generation.drift_tools import (
+            move_dense_templates as move_temps,  # ty: ignore  # ty: ignore[unused-suppression-comment]
+        )
+    except ImportError:
+        from spikeinterface.generation.drift_tools import (
+            move_all_dense_templates_by_displacement as move_temps,  # ty: ignore  # ty: ignore[unused-suppression-comment]
+        )
 
     assert template_data.registered_geom is not None
     source_probe = Probe(ndim=template_data.registered_geom.ndim)
@@ -130,7 +137,7 @@ def precompute_displaced_registered_templates(
     target_probe = Probe(ndim=geometry.ndim)
     target_probe.set_contacts(positions=geometry)
 
-    shifted_templates = move_dense_templates(
+    shifted_templates = move_temps(
         templates_array=template_data.templates[template_subset],
         displacements=displacements,
         source_probe=source_probe,
