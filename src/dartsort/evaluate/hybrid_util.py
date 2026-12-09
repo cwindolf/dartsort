@@ -14,7 +14,6 @@ from spikeinterface.core import BaseRecording, BaseSorting
 from spikeinterface.generation.drift_tools import (
     DriftingTemplates,
     InjectDriftingTemplatesRecording,
-    move_dense_templates,
 )
 
 from ..config import DeveloperConfig
@@ -118,11 +117,13 @@ def precompute_displaced_registered_templates(
     geometry: np.ndarray,
     displacements: np.ndarray,
     sampling_frequency: float = 30000,
-    template_subset=slice(None),  # noqa: B008
+    template_subset=slice(None),
 ) -> DriftingTemplates:
     """Use spikeinterface tools to turn templates on registered geom into
     precomputed drifting templates on the regular geom.
     """
+    from spikeinterface.generation.drift_tools import move_dense_templates
+
     assert template_data.registered_geom is not None
     source_probe = Probe(ndim=template_data.registered_geom.ndim)
     source_probe.set_contacts(positions=template_data.registered_geom)
