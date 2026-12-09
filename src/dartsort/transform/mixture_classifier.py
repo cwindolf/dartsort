@@ -19,10 +19,9 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from spikeinterface.core import BaseRecording
 
-from ..clustering.mixture import TruncatedMixtureModel
+from ..clustering.mixture import NeighborhoodLUT, TruncatedMixtureModel
 from ..util.data_util import DARTsortSorting
 from ..util.drift_util import get_stable_channels
 from ..util.internal_config import (
@@ -221,9 +220,15 @@ class TruncatedMixtureModelTransformer(BaseMixtureModelTransformer):
     def precompute(self):
         if not hasattr(self, "tmm"):
             return
-        self.tmm.update_lut(self.tmm.lut, puff=0.0)
+        lut = self.tmm.lut
+        lut = NeighborhoodLUT.from_units_and_neighbs(
+            unit_ids=lut.b.unit_ids,
+            neighb_ids=lut.b.neighb_ids,
+            n_units=lut.b.lut.shape[0],
+            n_neighbs=self.b.neighborhoods.shape[0] + 1,
+        )
+        self.tmm.update_lut(lut, puff=0.0)
         self.update_proposals()
-        # special handling of unmatched neighborhoods
         self.tmm.neighb_cov.pad_for_noise_score_(self.b.neighb_candidates.shape[0])
         self._precompute_neighborhoods_by_shift()
 
@@ -313,13 +318,11 @@ class TruncatedMixtureModelTransformer(BaseMixtureModelTransformer):
         self.precompute()
 
     def update_proposals(self):
-        # pad both these to allow unknown neighborhoods
         # TODO: if this is common, consider reworking candidate logic for inference.
         # could, for instance, precompute all possible neighborhoods and allow candidates
         # when neighborhoods are subsets of existing LUT neighborhoods. or, could expand
         # the search at inference time (like explore steps).
         neighb_candidates = self.tmm.lut.full_proposal_candidates()
-        neighb_candidates = F.pad(neighb_candidates, (0, 0, 0, 1), value=-1)
         self.register_buffer("neighb_candidates", neighb_candidates)
         self.register_buffer("neighb_candidate_counts", (neighb_candidates >= 0).sum(1))
 

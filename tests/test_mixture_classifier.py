@@ -165,3 +165,18 @@ def test_mixture_classifier_motion(tmp_path, simulations, drift):
 
         agreement = (predicted_labels == sorting.labels).mean()
         assert agreement > 0.99, agreement
+
+        ixs = np.arange(min(len(sorting), 100))
+        channels = torch.asarray(sorting.channels[ixs])
+        spike_data = {
+            classifier.pca_ds: torch.asarray(getattr(sorting, classifier.pca_ds)[ixs]),
+            "times_seconds": torch.asarray(sorting.times_seconds[ixs]),
+        }
+        waveforms = torch.empty(0)
+        before = classifier.transform(waveforms, channels=channels, **spike_data)
+        unmatched_id = classifier.b.neighborhoods.shape[0]
+        classifier.b.neighborhood_ids_by_shift[channels[0]] = unmatched_id
+        after = classifier.transform(waveforms, channels=channels, **spike_data)
+        unmatched = channels == channels[0]
+        assert (after["labels"][unmatched] == -1).all()
+        assert torch.equal(after["labels"][~unmatched], before["labels"][~unmatched])
