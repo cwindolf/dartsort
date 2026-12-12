@@ -55,7 +55,10 @@ refinement_kwargs = [
     dict(refinement_strategy=k) for k in refinement_strategies if k != "agglomerate"
 ]
 refinement_kwargs = [
-    dict(refinement_strategy="tmm", robust_strategy="huber"),
+    *[
+        dict(refinement_strategy=strategy, robust_strategy="huber")
+        for strategy in ("tmm", "forward")
+    ],
     *[
         rk | dict(refinement_strategy=strategy)
         for strategy in ("tmm", "forward")

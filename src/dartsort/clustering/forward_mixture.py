@@ -1286,8 +1286,14 @@ class ForwardMixtureModel(BaseMixtureModel):
         assert batch.probe_neighb_ids is not None
         assert batch.drift_neighb_ids is not None
         assert batch.drift_phases is not None
-        # TODO: Huber constants (needs to be per unit?)
-        assert self.p.robust_strategy == "none"
+        if self.p.robust_strategy == "huber":
+            # noise unit needs to be huber for constants to be shared by probe neighb
+            assert self.neighb_cov.huber_k is not None
+            huber_k = self.neighb_cov.b.huber_k
+        elif self.p.robust_strategy == "none":
+            huber_k = None
+        else:
+            panic(self.p.robust_strategy)
         phase_bin, phase_bin_offset = self.neighb_kernel.drift_phase_bins(
             batch.drift_phases
         )
@@ -1307,6 +1313,7 @@ class ForwardMixtureModel(BaseMixtureModel):
             unit_drift_lut=self.unit_drift_lut,
             deterpedx=self._batch_deterpedx(batch),
             lik_const=self.neighb_cov.b.lik_const,
+            huber_k=huber_k,
             fixed_responsibilities=fixed_responsibilities,
             skip_responsibility=skip_responsibility,
             robust_strategy=self.p.robust_strategy,
@@ -1339,7 +1346,6 @@ class ForwardMixtureModel(BaseMixtureModel):
                 allow_blanks=allow_blanks,
             )
         if self.p.robust_strategy == "huber":
-            assert scores.duties is not None
             mstep_weights = scores.duties
         elif self.p.robust_strategy == "none":
             mstep_weights = None
@@ -1756,6 +1762,7 @@ def _score_forward_batch(
     unit_drift_lut: NeighborhoodLUT,
     deterpedx: Tensor,
     lik_const: Tensor,
+    huber_k: Tensor | None,
     robust_strategy: RobustnessStrategy,
     scands: SparseCandidates | None = None,
     static_size: int | None = None,
@@ -1810,7 +1817,7 @@ def _score_forward_batch(
             basis_mean_phase_cross_dots=lut_params.b.basis_mean_phase_cross_dots,
             basis_phase_edge_dots=lut_params.b.basis_phase_edge_dots,
             basis_phase_cross_dots=lut_params.b.basis_phase_cross_dots,
-            huber_k=None,
+            huber_k=huber_k,
         )
     else:
         sparse_lls, sparse_weights = _calc_loglik_forward_rank0(
@@ -1826,7 +1833,7 @@ def _score_forward_batch(
             lik_const=lik_const,
             mean_phase_edge_dots=lut_params.b.mean_phase_edge_dots,
             mean_phase_cross_dots=lut_params.b.mean_phase_cross_dots,
-            huber_k=None,
+            huber_k=huber_k,
         )
     del probe_ixs, data_terms
 
@@ -2101,7 +2108,7 @@ def _stat_pass_forward_batch_(
         hatU *= Qflat[:, None, None]
         coefficients = hatubar.mul_(QWflat[:, None])
     else:
-        hatU = Qflat[:, None, None]
+        hatU = QWflat[:, None, None]
         coefficients = QWflat[:, None]
 
     n_phase_edges = neighb_kernel.kernel_phase_bins + 1
