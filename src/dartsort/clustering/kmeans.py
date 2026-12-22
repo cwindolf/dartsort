@@ -638,6 +638,7 @@ def batched_kmeans(
     beta: float = 1.0,
     kmeanspp_metric: SplitKmeansppMetric = "euc",
     scale_dist_args: tuple[float, float, float] | None = None,
+    centroids: Tensor | None = None,
 ) -> KMeansResult:
     """
     Compared to above:
@@ -664,59 +665,77 @@ def batched_kmeans(
     ntries_k = n_tries * k
     n_kmeanspps = n_tries * kmeanspp_seeds_per_try
 
-    # -- kmeanspp stage: initialization
-    centroid_ixs = torch.full((k, n_kmeanspps), n, dtype=torch.long, device=dev)
-    centroid_ixs[0] = torch.randint(n, size=(n_kmeanspps,), device=dev, generator=gen)
-    dists = X.new_empty((n_kmeanspps, n))
-    if kmeanspp_metric == "euc":
-        seed_bufs = None
-    elif kmeanspp_metric == "scaled_normeuc":
-        seed_bufs = X.new_empty((4, n_kmeanspps, n))
-    else:
-        panic(kmeanspp_metric)
-    Y = X[centroid_ixs[0]]
-    Ynormsq = Xnormsq[centroid_ixs[0]]
-    dists = _kmeanspp_distsq(
-        Y, Ynormsq, X, Xnormsq, dists, seed_bufs, kmeanspp_metric, scale_dist_args
-    )
-
-    # -- kmeanspp stage: loop
-    # buf for random sampling with Gumbel trick and new distance storage
-    _buf = torch.empty_like(dists)
-    for j in range(1, k):
-        # sample new centroid indices wppt dists (which is squared)
-        # gumbel max: argmax [log(d) + -log(-log(u))]
-        #  = argmax d / (-log u) = argmin d / (log u)
-        u = _buf.uniform_(generator=gen).log_()
-        u = torch.div(dists, u, out=u)
-        cix_j = torch.argmin(u, dim=1, out=centroid_ixs[j])
-
-        # grab jth centroid data
-        torch.index_select(X, dim=0, index=cix_j, out=Y)
-        torch.index_select(Xnormsq, dim=0, index=cix_j, out=Ynormsq)
-
-        # update distances
-        newdists = _kmeanspp_distsq(
-            Y, Ynormsq, X, Xnormsq, _buf, seed_bufs, kmeanspp_metric, scale_dist_args
+    if centroids is None:
+        # -- kmeanspp stage: initialization
+        centroid_ixs = torch.full((k, n_kmeanspps), n, dtype=torch.long, device=dev)
+        centroid_ixs[0] = torch.randint(
+            n, size=(n_kmeanspps,), device=dev, generator=gen
         )
-        torch.minimum(dists, newdists, out=dists)
-    del seed_bufs
+        dists = X.new_empty((n_kmeanspps, n))
+        if kmeanspp_metric == "euc":
+            seed_bufs = None
+        elif kmeanspp_metric == "scaled_normeuc":
+            seed_bufs = X.new_empty((4, n_kmeanspps, n))
+        else:
+            panic(kmeanspp_metric)
+        Y = X[centroid_ixs[0]]
+        Ynormsq = Xnormsq[centroid_ixs[0]]
+        dists = _kmeanspp_distsq(
+            Y, Ynormsq, X, Xnormsq, dists, seed_bufs, kmeanspp_metric, scale_dist_args
+        )
 
-    # -- kmeanspp finish: pick best by phi
-    if kmeanspp_seeds_per_try > 1:
-        phi = dists.mean(1).view(n_tries, kmeanspp_seeds_per_try)
-        best_kmpp = phi.argmin(1, keepdim=True)
-        centroid_ixs = centroid_ixs.view(k, n_tries, kmeanspp_seeds_per_try)
-        centroid_ixs = centroid_ixs.take_along_dim(dim=2, indices=best_kmpp[None, :, :])
-        assert centroid_ixs.shape == (k, n_tries, 1)
-        centroid_ixs = centroid_ixs[:, :, 0]
-    assert centroid_ixs.shape == (k, n_tries)
-    centroid_ixs = centroid_ixs.T.contiguous()
+        # -- kmeanspp stage: loop
+        # buf for random sampling with Gumbel trick and new distance storage
+        _buf = torch.empty_like(dists)
+        for j in range(1, k):
+            # sample new centroid indices wppt dists (which is squared)
+            # gumbel max: argmax [log(d) + -log(-log(u))]
+            #  = argmax d / (-log u) = argmin d / (log u)
+            u = _buf.uniform_(generator=gen).log_()
+            u = torch.div(dists, u, out=u)
+            cix_j = torch.argmin(u, dim=1, out=centroid_ixs[j])
 
-    # -- kmeans stage: initialization
-    Y = X[centroid_ixs].view(ntries_k, dim)
-    Ynormsq = Xnormsq[centroid_ixs].view(ntries_k)
-    dists = dists.resize_(n, ntries_k)
+            # grab jth centroid data
+            torch.index_select(X, dim=0, index=cix_j, out=Y)
+            torch.index_select(Xnormsq, dim=0, index=cix_j, out=Ynormsq)
+
+            # update distances
+            newdists = _kmeanspp_distsq(
+                Y,
+                Ynormsq,
+                X,
+                Xnormsq,
+                _buf,
+                seed_bufs,
+                kmeanspp_metric,
+                scale_dist_args,
+            )
+            torch.minimum(dists, newdists, out=dists)
+        del seed_bufs
+
+        # -- kmeanspp finish: pick best by phi
+        if kmeanspp_seeds_per_try > 1:
+            phi = dists.mean(1).view(n_tries, kmeanspp_seeds_per_try)
+            best_kmpp = phi.argmin(1, keepdim=True)
+            centroid_ixs = centroid_ixs.view(k, n_tries, kmeanspp_seeds_per_try)
+            centroid_ixs = centroid_ixs.take_along_dim(
+                dim=2, indices=best_kmpp[None, :, :]
+            )
+            assert centroid_ixs.shape == (k, n_tries, 1)
+            centroid_ixs = centroid_ixs[:, :, 0]
+        assert centroid_ixs.shape == (k, n_tries)
+        centroid_ixs = centroid_ixs.T.contiguous()
+
+        # -- kmeans stage: initialization
+        Y = X[centroid_ixs].view(ntries_k, dim)
+        Ynormsq = Xnormsq[centroid_ixs].view(ntries_k)
+        dists = dists.resize_(n, ntries_k)
+    else:
+        assert n_tries == 1
+        assert centroids.shape == (k, dim)
+        Y = centroids.to(X).clone()
+        Ynormsq = torch.linalg.vector_norm(Y, dim=1).square_()
+        dists = X.new_empty((n, ntries_k))
     e = X.new_empty((n, n_tries, k))
     N = X.new_ones((n_tries, k))
     Ntot = X.new_full((), float(n))

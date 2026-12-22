@@ -1439,11 +1439,13 @@ class ForwardMixtureModel(BaseMixtureModel):
         noise_log_prop: Tensor | float = -torch.inf,
         fix_responsibilities: bool | None = None,
         basis_batch_size: int = 128,
+        bases: Tensor | None = None,
     ) -> ComponentBlockFitResult:
         assert self.noise is not None
         n_blocks, max_block_units = data.block_unit_ids.shape
         assert responsibilities.shape == (data.N, max_block_units)
         assert total_log_proportions.shape == (n_blocks,)
+        assert bases is None or bases.shape[1] == self.signal_rank > 0
         if data.data.sample_weights is None:
             sample_weights = responsibilities.new_ones(data.N)
         else:
@@ -1459,6 +1461,8 @@ class ForwardMixtureModel(BaseMixtureModel):
             valid_block_units
         ]
         del unit_n, block_n
+        if bases is not None:
+            bases = bases[data.block_unit_ids[valid_block_units]]
 
         data, responsibilities = data.keep_units_by_resp(
             valid_block_units, responsibilities
@@ -1512,7 +1516,16 @@ class ForwardMixtureModel(BaseMixtureModel):
         model.update_lut(model.lut)
         del stats
 
-        if self.signal_rank:
+        if bases is not None:
+            assert model.footprints is not None
+            footprint = model.footprints.b.unit_srgeom_footprint
+            footprint_bases = _gather_footprint_values(
+                bases.view(n_units, -1, n_srgeom), footprint
+            )
+            model._set_footprint_bases_(
+                footprint_bases.view(n_units, self.signal_rank, self.noise.rank, -1)
+            )
+        elif self.signal_rank:
             assert model.footprints is not None
             footprint_bases = model.b.means.new_zeros(
                 (
