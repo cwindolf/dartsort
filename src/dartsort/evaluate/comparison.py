@@ -12,6 +12,7 @@ from ..clustering import merge
 from ..util.data_util import pos_int_unique_and_counts
 from ..util.logging_util import progbar
 from .analysis import DARTsortAnalysis
+from .metrics import brier_scores, soft_assignment
 
 
 @dataclass
@@ -33,6 +34,9 @@ class DARTsortGroundTruthComparison:
     compute_distances: bool = True
     compute_unsorted_recall: bool = True
     unsorted_match_radius: float = 50.0
+    unsorted_delta_time: float = 0.2
+    unsorted_trough_align: bool = True
+    brier_temperatures: tuple[float, ...] = (1.0, 4.0)
     distance_kind: Literal["rms", "max", "deconv"] = "deconv"
 
     def __post_init__(self):
@@ -139,100 +143,43 @@ class DARTsortGroundTruthComparison:
         self._unit_info_cache[k] = res
         return res
 
-    def soft_assignment_key(
-        self, to_try=("gmm_responsibilities",)
-    ) -> str | None:
-        if hasattr(self, "_soft_assignment_key"):
-            return self._soft_assignment_key
-        for k in to_try:
-            if hasattr(self.tested_analysis.sorting, k):
-                self._soft_assignment_key = k
-                return k
-        self._soft_assignment_key = None
-        return None
-
-    # def brier_score(self, gt_unit: int) -> tuple[float, float | None]:
-    #     """Compute something like a Brier score in our context
-
-    #     There are edge cases in spike sorting that normal Brier score doesn't deal with.
-    #     First of all, the GT and tested event counts are different, as are the GT and tested
-    #     class counts. This means we have FPs and FNs for both events and classes. So we have
-    #     to handle those cases.
-
-    #     For handling the class mapping from GT to tested:
-    #         - Use the best matching sorted unit's soft score as the probability of the
-    #         true class.
-    #         - If a GT unit has no matched sorted unit, its Brier score is 2, the worst
-    #         possible score.
-
-    #     That's how we deal with classe. Now for the spikes.
-
-    #     Else, we go spike by spike through the GT spikes and get a score for the
-    #     ith spike as brier[i], and output mean(brier).
-    #     The cases are: TP, FP, FN.
-
-    #         -  For a true positive, it's standard. Spike i's resp[i, 0] is its true class
-    #         prob, so...
-    #             brier[i] = (1 - resp[i, 0])**2 + (resp[i, 1:]**2).sum()
-
-    #         -  Now, for a false positive. This spike might come from another class, but we
-    #         don't know which one here. It's debatable what to do -- you could try to figure out
-    #         what the best matching unit is for the true class... but we don't even know if the
-    #         spike exists in the GT sorting, much less which one it is. So, we just set
-    #             brier[i] = 2
-    #         The worst possible value.
-
-    #         -  For a false negative, it's the same situation. Maybe the spike got picked up by another
-    #         unit and has some mass on the best matching unit's component, but we don't
-    #         know that, so we set
-    #             brier[i] = 2
-    #     """
-    #     in_gt_unit, matched_gt_indices, only_gt_indices = self.matched_and_missed(
-    #         gt_unit
-    #     )
-
-    #     # hard brier score
-
-    #     tpmask = gt_is_tp[in_gt]
-    #     fnmask = np.logical_not(tpmask)
-    #     hard_brier = 2.0 * fnmask.mean()
-    #     brier_records.append(
-    #         dict(
-    #             gt_unit_id=gt_unit_id,
-    #             matched=matched,
-    #             brier=hard_brier,
-    #             kind="hard",
-    #             true_class_mean_prob=tpmask.mean(),
-    #         )
-    #     )
-
-    #     # soft...
-    #     tested_ix = tested_index_of_gt[in_gt]
-    #     uresp = resp[tested_ix]
-    #     ucand = cand[tested_ix]
-    #     # handle subtraction of true class one hot
-    #     isbest = ucand == tested_best_match
-
-    #     true_class_probs = uresp[isbest]
-    #     uresp[isbest] = 0.0
-    #     sbrier = np.square(uresp).sum(axis=1)
-    #     sbrier += np.square(noiseresp[tested_ix])
-    #     sbrier += np.logical_not(isbest.any(1))
-    #     pass
-
-    # def brier_scores(self) -> tuple[np.ndarray, np.ndarray | None]:
-    #     has_soft = self.soft_assignment_key() is not None
-    #     hard_scores = np.zeros(self.n_gt_units)
-    #     if has_soft:
-    #         soft_scores = np.zeros_like(hard_scores)
-    #     else:
-    #         soft_scores = None
-    #     for j, gt_unit in enumerate(self.unit_ids):
-    #         hard_scores[j], ss = self.brier_score(gt_unit)
-    #         if ss is not None:
-    #             assert soft_scores is not None
-    #             soft_scores[j] = ss
-    #     return hard_scores, soft_scores
+    def brier_scores(self) -> pd.DataFrame:
+        self._calculate_greedy_confusion_and_detection()
+        gt_labels = self.gt_analysis.sorting.labels
+        assert gt_labels is not None
+        tested_sorting = self.tested_analysis.sorting
+        candidates, probabilities = soft_assignment(tested_sorting)
+        df = None
+        for temperature in self.brier_temperatures:
+            scores = brier_scores(
+                gt_labels=gt_labels,
+                test2gt=self._tested_to_gt,
+                candidates=candidates,
+                probabilities=probabilities,
+                temperature=temperature,
+            )
+            name = f"brier_t{temperature:g}"
+            if df is None:
+                df = scores.rename(
+                    columns=dict(
+                        brier=name,
+                        brier_missed=f"{name}_missed",
+                        brier_detected=f"{name}_detected",
+                        brier_false=f"{name}_false",
+                        matched_unit=f"{name}_matched_unit",
+                    )
+                )
+            else:
+                df[name] = scores.brier
+        assert df is not None
+        candidates, probabilities = soft_assignment(tested_sorting, labels_only=True)
+        df["brier_labels"] = brier_scores(
+            gt_labels=gt_labels,
+            test2gt=self._tested_to_gt,
+            candidates=candidates,
+            probabilities=probabilities,
+        ).brier
+        return df
 
     def _unit_info_dataframe(self, force_distances=False, perf_only=False):
         firing_rates = self.gt_analysis.firing_rates()
@@ -244,11 +191,6 @@ class DARTsortGroundTruthComparison:
         df["gt_firing_rate"] = firing_rates
         df["gt_sorter_name"] = self.gt_analysis.name or ""
         df["tested_sorter_name"] = self.tested_analysis.name or ""
-
-        # hbrier, sbrier = self.brier_scores()
-        # df["brier_hard"] = hbrier
-        # if sbrier is not None:
-        #     df["brier_soft"] = sbrier
 
         if perf_only:
             return df
@@ -272,6 +214,7 @@ class DARTsortGroundTruthComparison:
             assert self.unsorted_detection is not None
             rec.append(self.unsorted_detection[self.gt_analysis.in_unit(uid)].mean())
         df["unsorted_recall"] = rec
+        df = df.join(self.brier_scores())
         return df
 
     @property
@@ -425,14 +368,28 @@ class DARTsortGroundTruthComparison:
             return
         if self.verbose:
             print("Calculate unsorted detection...")
-        from dartsort.evaluate.hybrid_util import greedy_match_counts
+        from dartsort.evaluate.hybrid_util import (
+            greedy_match_counts,
+            trough_align_sorting,
+        )
 
+        gt_sorting = self.gt_analysis.sorting
+        tested_sorting = self.tested_analysis.sorting
+        if self.unsorted_trough_align:
+            assert self.gt_analysis.template_data is not None
+            assert self.tested_analysis.template_data is not None
+            gt_sorting = trough_align_sorting(
+                gt_sorting, self.gt_analysis.template_data
+            )
+            tested_sorting = trough_align_sorting(
+                tested_sorting, self.tested_analysis.template_data
+            )
         frames_per_ms = self.gt_analysis.recording.sampling_frequency / 1000
-        delta_frames = self.delta_time * frames_per_ms
         greedy_res = greedy_match_counts(
-            self.gt_analysis.sorting,
-            self.tested_analysis.sorting,
-            radius_frames=int(delta_frames),
+            gt_sorting,
+            tested_sorting,
+            radius_frames=round(self.unsorted_delta_time * frames_per_ms),
+            radius_um=self.unsorted_match_radius,
             show_progress=self.verbose,
         )
         c = greedy_res["counts"]
@@ -583,7 +540,10 @@ class DARTsortGroundTruthComparison:
             frames_per_ms = self.gt_analysis.recording.sampling_frequency / 1000
             delta_frames = int(self.delta_time * frames_per_ms)
             greedy_res = greedy_match_counts(
-                gt_sorting_fn, tested_sorting_fn, radius_frames=delta_frames
+                gt_sorting_fn,
+                tested_sorting_fn,
+                radius_frames=delta_frames,
+                radius_um=self.unsorted_match_radius,
             )
             gtfn_index_of_testedfn = greedy_res["test2gt_spike"]
 

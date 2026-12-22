@@ -95,6 +95,12 @@ class TemplateData:
     def main_channels(self) -> np.ndarray:
         return self.snrs_by_channel().argmax(axis=1)
 
+    def main_channel_trough_realignment_offsets(self) -> np.ndarray:
+        main_traces = self.templates[
+            np.arange(len(self.templates)), :, self.main_channels()
+        ]
+        return main_traces.argmin(axis=1) - self.trough_offset_samples
+
     def template_locations(self, mode="channel", radius=100.0) -> np.ndarray:
         assert mode in ("localization", "channel")
 

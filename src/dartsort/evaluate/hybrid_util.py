@@ -260,6 +260,24 @@ def greedy_match(
     return assignments, gt_unmatched
 
 
+def trough_align_sorting(
+    sorting: DARTsortSorting, template_data: TemplateData
+) -> DARTsortSorting:
+    assert sorting.labels is not None
+    if np.unique(template_data.unit_ids).size < template_data.unit_ids.size:
+        template_data = template_data.coarsen()
+    labeled = sorting.labels >= 0
+    assert np.isin(sorting.labels[labeled], template_data.unit_ids).all()
+    n_lags = max(sorting.labels.max(), template_data.unit_ids.max()) + 1
+    lags = np.zeros(n_lags, dtype=np.int64)
+    lags[template_data.unit_ids] = (
+        template_data.main_channel_trough_realignment_offsets()
+    )
+    times_samples = sorting.times_samples.copy()
+    times_samples[labeled] += lags[sorting.labels[labeled]]
+    return sorting.ephemeral_replace(times_samples=times_samples)
+
+
 def greedy_match_counts(
     gt_sorting: DARTsortSorting,
     tested_sorting: DARTsortSorting,

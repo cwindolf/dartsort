@@ -328,13 +328,48 @@ class DARTsortSorting:
             drop_doubles=drop_doubles, return_kept_indices=True
         )  # type: ignore
 
+        if template_data is None and template_cfg is not None:
+            from ..templates.postprocess_util import estimate_template_library
+
+            _, template_data = estimate_template_library(
+                recording=recording,
+                sorting=self,
+                motion=motion,
+                template_cfg=template_cfg,
+            )
+
+        # if we have templates, use them to derive sparsity and skip the spikeinterface stuff
+        main_channel_indices = None
+        if template_data is not None:
+            chan_td = template_data
+            if np.unique(template_data.unit_ids).size < template_data.unit_ids.size:
+                chan_td = template_data.coarsen()
+
+            unit_ids = np.asarray(sorting.unit_ids)
+            assert np.isin(unit_ids, chan_td.unit_ids).all()
+
+            channel_locations = recording.get_channel_locations()
+            if chan_td.registered_geom is None:
+                template_geom = channel_locations
+            else:
+                template_geom = chan_td.registered_geom
+
+            template_ix = np.full(chan_td.unit_ids.max() + 1, -1)
+            template_ix[chan_td.unit_ids] = np.arange(chan_td.unit_ids.size)
+            main_pos = template_geom[chan_td.main_channels()[template_ix[unit_ids]]]
+            dist = np.linalg.norm(main_pos[:, None] - channel_locations[None], axis=2)
+            main_channel_indices = dist.argmin(axis=1)
+
         if estimate_si_sparsity:
-            sparsity = estimate_sparsity(sorting, recording)
+            sparsity = estimate_sparsity(
+                sorting, recording, main_channel_indices=main_channel_indices
+            )
         else:
             sparsity = None
         analyzer = create_sorting_analyzer(
             sorting=sorting,
             recording=recording,
+            main_channel_indices=main_channel_indices,
             sparsity=sparsity,
             sparse=estimate_si_sparsity,
             return_in_uV=False,
@@ -351,16 +386,6 @@ class DARTsortSorting:
             loc_ext.params = {}
             loc_ext.run_info = {"run_completed": True}
             analyzer.extensions["spike_locations"] = loc_ext
-
-        if template_data is None and template_cfg is not None:
-            from ..templates.postprocess_util import estimate_template_library
-
-            _, template_data = estimate_template_library(
-                recording=recording,
-                sorting=self,
-                motion=motion,
-                template_cfg=template_cfg,
-            )
 
         if template_data is not None:
             td_ext = ComputeTemplates(analyzer)
