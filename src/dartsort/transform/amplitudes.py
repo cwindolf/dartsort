@@ -218,9 +218,12 @@ class Voltage(BaseWaveformFeaturizer):
         assert torch.equal(chans_arange, cix)
         self.register_buffer("main_channel_relative_inds", rel_inds)
 
-    def transform(self, waveforms, *, channels, **unused):
-        waveforms_at_time = waveforms[:, self.trough_offset_samples]
+    def transform(self, waveforms, *, channels, time_shifts=None, **unused):
         rel_inds = self.b.main_channel_relative_inds[channels]
-        waveforms_at_time = waveforms_at_time.to(device=rel_inds.device)
-        v = waveforms_at_time.take_along_dim(rel_inds[:, None], dim=1)[:, 0]
+        time_ix = torch.full_like(rel_inds, self.trough_offset_samples)
+        if time_shifts is not None:
+            time_ix += time_shifts.to(time_ix)
+        waveforms = waveforms.to(device=rel_inds.device)
+        main_traces = waveforms.take_along_dim(rel_inds[:, None, None], dim=2)[:, :, 0]
+        v = main_traces.take_along_dim(time_ix[:, None], dim=1)[:, 0]
         return {self.name: v}

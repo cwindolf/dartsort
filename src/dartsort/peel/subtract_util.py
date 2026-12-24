@@ -18,6 +18,7 @@ from ..util.internal_config import (
     FeaturizationConfig,
     PeakSign,
     SubtractionConfig,
+    SubtractionRealignment,
 )
 from ..util.py_util import databag, panic
 from ..util.spiketorch import grab_spikes, subtract_spikes_
@@ -438,7 +439,9 @@ class LinearMatchedFilterProposer:
     trough_offset_samples: int
     spike_length_samples: int
     field_patch_channel_index: Tensor
-    reduction: Literal["sum", "max"] = "sum"
+    reduction: Literal["sum", "max", "signed"] = "sum"
+    peak_sign: PeakSign = "both"
+    trough_priority: float | None = None
     time_chunk: int = 4096
     audit: bool = False
     field: Tensor | None = None
@@ -446,6 +449,21 @@ class LinearMatchedFilterProposer:
 
     def __post_init__(self) -> None:
         self.filters = self.filters / self.filters.norm(dim=1, keepdim=True)
+        if self.reduction == "signed":
+            # make sign work with troughs
+            assert self.filters.shape[0] == 1
+            if self.filters[0, self.filter_trough_offset] > 0:
+                self.filters = -self.filters
+        elif self.peak_sign != "both":
+            raise ValueError(f"{self.reduction} {self.peak_sign}")
+
+    @property
+    def field_peak_sign(self) -> PeakSign:
+        return self.peak_sign if self.reduction == "signed" else "pos"
+
+    @property
+    def field_fill(self) -> float:
+        return 0.0 if self.reduction == "signed" else -torch.inf
 
     @property
     def receptive_field(self) -> int:
@@ -487,7 +505,7 @@ class LinearMatchedFilterProposer:
             patch_starts,
             self.field_patch_length,
             relative_peak_radius=self.relative_peak_radius,
-            peak_sign="pos",
+            peak_sign=self.field_peak_sign,
             peak_channel_index=self.peak_channel_index,
         )
 
@@ -498,14 +516,15 @@ class LinearMatchedFilterProposer:
         self, residual: Tensor, detection_mask: Tensor | None
     ) -> PeakProposals:
         assert self.field is not None and self.peak_map is not None
+        signed = self.reduction == "signed"
         times_samples, channels = deduplicate_globally(
             self.field,
-            peak_sign_to_pos(self.field, "pos"),
+            peak_sign_to_pos(self.field, self.field_peak_sign),
             self.peak_map,
             self.threshold,
-            peak_sign="pos",
+            peak_sign=self.field_peak_sign,
             dedup_temporal_radius=self.detect_dedup_radius,
-            trough_priority=None,
+            trough_priority=self.trough_priority if signed else None,
             remove_exact_duplicates=self.remove_exact_duplicates,
             detection_mask=None if detection_mask is None else detection_mask[:, :-1],
         )
@@ -516,6 +535,8 @@ class LinearMatchedFilterProposer:
         )
 
     def score_from_responses(self, responses: Tensor) -> Tensor:
+        if self.reduction == "signed":
+            return responses[:, 0].neg_()
         scores = responses.square_()
         if self.reduction == "sum":
             return scores.sum(1)
@@ -536,7 +557,7 @@ class LinearMatchedFilterProposer:
         return out
 
     def full_proposal_score_field(self, residual: Tensor) -> Tensor:
-        field = residual.new_full(residual.shape, -torch.inf)
+        field = residual.new_full(residual.shape, self.field_fill)
         dense = self.dense(residual[:, :-1])
         field[self.trough_offset : self.trough_offset + dense.shape[0], :-1] = dense
         return field
@@ -579,20 +600,21 @@ class LinearMatchedFilterProposer:
     def _full_peak_map(self) -> Tensor:
         assert self.field is not None
         return is_extreme_transpose_no_pad(
-            peak_sign_to_pos(self.field, "pos"),
+            peak_sign_to_pos(self.field, self.field_peak_sign),
             dt=self.relative_peak_radius,
             neighbors=self.peak_channel_index,
         )
 
     def _check(self, residual: Tensor) -> None:
         assert self.field is not None and self.peak_map is not None
-        reference = self.full_proposal_score_field(residual)
+        reference = self.full_proposal_score_field(residual)[:, :-1]
+        field = self.field[:, :-1]
         off = reference.isfinite().logical_and_(
-            torch.isclose(reference, self.field, rtol=1e-4, atol=1e-5).logical_not_()
+            torch.isclose(reference, field, rtol=1e-4, atol=1e-5).logical_not_()
         )
         bad = int(off.sum())
         if bad:
-            worst = (reference - self.field).abs().nan_to_num().max()
+            worst = (reference - field).abs().nan_to_num().max()
             raise ValueError(
                 f"patched linear field differs at {bad} sites, worst {worst:.3e}"
             )
@@ -674,11 +696,20 @@ def make_peak_proposer(
         assert proposal_filters is not None
         assert channel_index is not None
         assert proposal_filter_trough_offset is not None
+        signed = proposal == "tpca" and proposal_filters.shape[0] == 1
+        if signed:
+            reduction, threshold = "signed", p.proposal_threshold
+        elif proposal == "tpca":
+            reduction, threshold = "sum", p.proposal_threshold**2
+        else:
+            reduction, threshold = "max", p.proposal_threshold**2
         return LinearMatchedFilterProposer(
             filters=proposal_filters,
             filter_trough_offset=proposal_filter_trough_offset,
-            threshold=p.proposal_threshold**2,
-            reduction="sum" if proposal == "tpca" else "max",
+            threshold=threshold,
+            reduction=reduction,
+            peak_sign=p.peak_sign,
+            trough_priority=p.proposal_trough_priority,
             relative_peak_radius=p.relative_peak_radius_samples,
             detect_dedup_radius=spike_length_samples,
             peak_channel_index=peak_channel_index,
@@ -746,8 +777,11 @@ class ChunkSubtracter(BModule):
         peak_sign: PeakSign = "both",
         exclusion_time_radius: int = 7,
         pos_exclusion_time_radius: int | None = None,
-        realign_to_denoiser: bool = False,
-        denoiser_realignment_shift: int = 5,
+        realignment: SubtractionRealignment = "none",
+        realignment_shift: int = 5,
+        realignment_filter: Tensor | None = None,
+        realignment_filter_trough_offset: int | None = None,
+        dedup_realigned: bool = False,
         max_iter: int = 100,
         save_iteration: bool = False,
         save_residnorm_decrease: bool = False,
@@ -764,8 +798,13 @@ class ChunkSubtracter(BModule):
         self.peak_sign = peak_sign
         self.exclusion_time_radius = exclusion_time_radius
         self.pos_exclusion_time_radius = pos_exclusion_time_radius
-        self.realign_to_denoiser = realign_to_denoiser
-        self.denoiser_realignment_shift = denoiser_realignment_shift
+        self.realignment = realignment
+        self.realignment_shift = realignment_shift
+        self.realignment_filter_trough_offset = realignment_filter_trough_offset
+        self.dedup_realigned = dedup_realigned
+        if realignment.startswith("tpca1_"):
+            assert realignment_filter is not None
+            assert realignment_filter_trough_offset is not None
         self.max_iter = max_iter
         self.save_iteration = save_iteration
         self.save_residnorm_decrease = save_residnorm_decrease
@@ -778,6 +817,7 @@ class ChunkSubtracter(BModule):
         self.register_buffer_or_none("extract_mask", extract_mask)
         self.register_buffer_or_none("dedup_channel_index", dedup_channel_index)
         self.register_buffer_or_none("subtract_rel_inds", subtract_rel_inds)
+        self.register_buffer_or_none("realignment_filter", realignment_filter)
         self.register_buffer_or_none("local_whiteners", local_whiteners)
         self.register_buffer_or_none("whitening_kernel", whitening_kernel)
         assert extract_index is None or extract_mask is not None
@@ -871,6 +911,10 @@ class ChunkSubtracter(BModule):
             if self.save_iteration:
                 peaks.features["iteration"] = torch.full_like(peaks.times_samples, it)
 
+            if self.dedup_realigned and "time_shifts" in peaks.features:
+                realigned_times = peaks.times_samples + peaks.features["time_shifts"]
+                self._mask_out(self._exclusion_footprint_at(realigned_times, peaks.channels))
+
             self._subtract(peaks)
             assert self.residual is not None
             self.proposer.update(self.residual, peaks)
@@ -894,14 +938,19 @@ class ChunkSubtracter(BModule):
         return keep
 
     def _exclusion_footprint(self, peaks: PeakProposals) -> ExclusionFootprint:
+        return self._exclusion_footprint_at(peaks.times_samples, peaks.channels)
+
+    def _exclusion_footprint_at(
+        self, times_samples: Tensor, channels: Tensor
+    ) -> ExclusionFootprint:
         assert self.residual is not None
         assert self._exclusion_time_ix is not None
-        time_ix = peaks.times_samples.unsqueeze(1) + self._exclusion_time_ix
+        time_ix = times_samples.unsqueeze(1) + self._exclusion_time_ix
         time_ix = time_ix.clamp_(0, self.residual.shape[0] - 1)
         if self.b.dedup_channel_index is not None:
-            chan_ix = self.b.dedup_channel_index[peaks.channels]
+            chan_ix = self.b.dedup_channel_index[channels]
         else:
-            chan_ix = peaks.channels.unsqueeze(1)
+            chan_ix = channels.unsqueeze(1)
         return ExclusionFootprint(time_ix=time_ix, chan_ix=chan_ix)
 
     def _denoise_and_check_score(
@@ -939,9 +988,11 @@ class ChunkSubtracter(BModule):
         )
         features.update(new_feats)
 
-        if self.realign_to_denoiser:
+        if self.realignment == "none":
+            dt = None
+        elif self.realignment == "denoiser":
             assert self.b.subtract_rel_inds is not None
-            features["time_shifts"], realign_mask = denoiser_time_shifts(
+            dt = denoiser_time_shifts(
                 waveforms=waveforms,
                 channels=peaks.channels,
                 voltages=peaks.voltages,
@@ -949,14 +1000,50 @@ class ChunkSubtracter(BModule):
                 trough_offset_samples=self.trough_offset_samples,
                 spike_length_samples=self.spike_length_samples,
                 peak_sign=self.peak_sign,
-                denoiser_realignment_shift=self.denoiser_realignment_shift,
-                detection_mask=self.detection_mask,
-                times_samples=peaks.times_samples,
+                realignment_shift=self.realignment_shift,
             )
-            if realign_mask is not None:
-                accept.logical_and_(realign_mask)
+        elif self.realignment in (
+            "tpca1_xcorr",
+            "tpca1_xcorr_energy",
+            "tpca1_signedxcorr",
+            "tpca1_signedxcorr_energy",
+        ):
+            assert self.b.realignment_filter is not None
+            assert self.realignment_filter_trough_offset is not None
+            dt = filter_xcorr_time_shifts(
+                waveforms=waveforms,
+                voltages=peaks.voltages,
+                realignment_filter=self.b.realignment_filter,
+                filter_trough_offset=self.realignment_filter_trough_offset,
+                trough_offset_samples=self.trough_offset_samples,
+                realignment_shift=self.realignment_shift,
+                signed=self.realignment.startswith("tpca1_signedxcorr"),
+                energy_weighted=self.realignment.endswith("_energy"),
+            )
+        elif self.realignment == "svd":
+            assert self.b.subtract_rel_inds is not None
+            dt = svd_time_shifts(
+                waveforms=waveforms,
+                channels=peaks.channels,
+                subtract_rel_inds=self.b.subtract_rel_inds,
+                trough_offset_samples=self.trough_offset_samples,
+                realignment_shift=self.realignment_shift,
+            )
+        else:
+            panic(self.realignment)
+        if dt is not None:
+            features["time_shifts"] = dt
+            # did we land in the drink?
+            if self.detection_mask is not None:
+                landed = self.detection_mask[peaks.times_samples + dt, peaks.channels]
+                accept.logical_and_(landed)
 
         return waveforms, features, accept
+
+    def _mask_out(self, excl: ExclusionFootprint) -> None:
+        assert self.detection_mask is not None
+        self.detection_mask[excl.time_ix[:, :, None], excl.chan_ix[:, None, :]] = 0
+        self._mask_touched = True
 
     def _exclude(
         self, excl: ExclusionFootprint, peaks: PeakProposals, peak_ix: Tensor
@@ -965,10 +1052,8 @@ class ChunkSubtracter(BModule):
 
         Takes extra care to exclude positive peaks appearing near stronger troughs.
         """
-        assert self.detection_mask is not None
         assert self.residual is not None
-        self.detection_mask[excl.time_ix[:, :, None], excl.chan_ix[:, None, :]] = 0
-        self._mask_touched = True
+        self._mask_out(excl)
 
         if not self.pos_exclusion_time_radius:
             return
@@ -1090,10 +1175,8 @@ def denoiser_time_shifts(
     trough_offset_samples: int,
     spike_length_samples: int,
     peak_sign: "PeakSign",
-    denoiser_realignment_shift: int,
-    detection_mask: Tensor | None = None,
-    times_samples: Tensor | None = None,
-) -> tuple[Tensor, Tensor | None]:
+    realignment_shift: int,
+) -> Tensor:
     # extract main channel traces
     main_channel_rel_inds = subtract_rel_inds[channels]
     denoised_main_channel_traces = waveforms.take_along_dim(
@@ -1104,10 +1187,10 @@ def denoiser_time_shifts(
     denoised_main_channel_traces = denoised_main_channel_traces[:, :, 0]
 
     # extract window around trough
-    start = trough_offset_samples - denoiser_realignment_shift
-    end = trough_offset_samples + denoiser_realignment_shift + 1
+    start = trough_offset_samples - realignment_shift
+    end = trough_offset_samples + realignment_shift + 1
     snips = denoised_main_channel_traces[:, start:end]
-    assert snips.shape == (nwf, 2 * denoiser_realignment_shift + 1)
+    assert snips.shape == (nwf, 2 * realignment_shift + 1)
 
     # handle the sign of the events so that we can align to maxima
     if peak_sign == "both":
@@ -1119,16 +1202,60 @@ def denoiser_time_shifts(
 
     # find shifts just by argmax
     peaks = snips.argmax(dim=1)
-    dt = peaks.sub_(denoiser_realignment_shift)
+    return peaks.sub_(realignment_shift)
 
-    # did we land in the drink?
-    if detection_mask is not None:
-        assert times_samples is not None
-        mask = detection_mask[times_samples + dt, channels]
+
+def filter_xcorr_time_shifts(
+    waveforms: Tensor,
+    voltages: Tensor,
+    realignment_filter: Tensor,
+    filter_trough_offset: int,
+    trough_offset_samples: int,
+    realignment_shift: int,
+    signed: bool,
+    energy_weighted: bool,
+) -> Tensor:
+    nwf, spike_length_samples, _ = waveforms.shape
+    (filter_length,) = realignment_filter.shape
+    if realignment_filter[filter_trough_offset] > 0:
+        realignment_filter = -realignment_filter
+    n_shifts = 2 * realignment_shift + 1
+    start = trough_offset_samples - realignment_shift - filter_trough_offset
+    end = start + n_shifts + filter_length - 1
+    assert 0 <= start and end <= spike_length_samples
+
+    waveforms = waveforms.nan_to_num()
+    windows = waveforms[:, start:end].unfold(1, filter_length, 1)
+    assert windows.shape[:2] == (nwf, n_shifts)
+    xcorrs = windows @ realignment_filter  # (nwf, n_shifts, channels)
+    if energy_weighted:
+        weights = waveforms.square().sum(dim=1)
+        scores = (xcorrs * weights[:, None]).sum(dim=2)
     else:
-        mask = None
+        scores = xcorrs.sum(dim=2)
+    if signed:
+        scores.mul_(torch.sign(voltages).neg_()[:, None])
+    return scores.argmax(dim=1).sub_(realignment_shift)
 
-    return dt, mask
+
+def svd_time_shifts(
+    waveforms: Tensor,
+    channels: Tensor,
+    subtract_rel_inds: Tensor,
+    trough_offset_samples: int,
+    realignment_shift: int,
+) -> Tensor:
+    # TODO: remove
+    waveforms = waveforms.nan_to_num()
+    gram = waveforms.mT @ waveforms
+    _, eigvecs = torch.linalg.eigh(gram)
+    spatial = eigvecs[:, :, -1]
+    temporal = (waveforms @ spatial[:, :, None])[:, :, 0]
+    main_loading = spatial.take_along_dim(subtract_rel_inds[channels][:, None], dim=1)[:, 0]
+    temporal.mul_(torch.where(main_loading < 0, -1.0, 1.0)[:, None])
+    start = trough_offset_samples - realignment_shift
+    end = trough_offset_samples + realignment_shift + 1
+    return temporal[:, start:end].argmin(dim=1).sub_(realignment_shift)
 
 
 def extract_output_waveforms(

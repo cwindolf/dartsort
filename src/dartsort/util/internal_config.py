@@ -758,6 +758,16 @@ PeakSign = Literal["pos", "neg", "both"]
 
 DetectionProposal = Literal["voltage", "tpca", "vq"]
 
+SubtractionRealignment = Literal[
+    "none",
+    "denoiser",
+    "tpca1_xcorr",
+    "tpca1_xcorr_energy",
+    "tpca1_signedxcorr",
+    "tpca1_signedxcorr_energy",
+    "svd",
+]
+
 WaveformKind = Literal["collisioncleaned", "denoised"]
 
 
@@ -772,6 +782,7 @@ class SubtractionConfig:
     detection_proposal: DetectionProposal = "tpca"
     proposal_filters: int = 1
     propose_with_score_net: bool = False
+    proposal_trough_priority: float | None = None
 
     voltage_threshold: float = 3.0
     proposal_threshold: float = 7.0
@@ -781,8 +792,9 @@ class SubtractionConfig:
 
     # subtraction
     peak_sign: PeakSign = "both"
-    realign_to_denoiser: bool = True
-    denoiser_realignment_shift: int = 5
+    realignment: SubtractionRealignment = "denoiser"
+    realignment_shift: int = 5
+    dedup_realigned: bool = False
     relative_peak_radius_samples: int = 5
     relative_peak_radius_um: float | None = 35.0
     spatial_dedup_radius_um: float | None = 50.0
@@ -1556,7 +1568,9 @@ def _initial_detection_cfg(
             subtraction_threshold=cfg.initial_threshold,
             spatial_dedup_radius_um=cfg.deduplication_radius_um,
             subtract_radius_um=cfg.subtraction_radius_um,
-            realign_to_denoiser=cfg.realign_to_denoiser,
+            realignment=cfg.realignment,
+            realignment_shift=cfg.realignment_shift,
+            dedup_realigned=cfg.dedup_realigned,
             threshold_before_whitening=cfg.threshold_before_whitening,
             subtract_global_dedup=cfg.subtract_global_dedup,
             chunk_length_samples=cfg.chunk_length_samples,

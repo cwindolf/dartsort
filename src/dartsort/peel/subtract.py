@@ -69,7 +69,7 @@ class SubtractionPeeler(BasePeeler):
         dtype=torch.float,
     ):
         fixed_property_keys = ("channels", "times_seconds")
-        if p.realign_to_denoiser:
+        if p.realignment != "none":
             fixed_property_keys = fixed_property_keys + ("time_shifts",)
         if save_collidedness:
             fixed_property_keys = fixed_property_keys + ("collidedness",)
@@ -154,6 +154,8 @@ class SubtractionPeeler(BasePeeler):
         self.register_buffer_or_none("whitening_kernel", None)
         self.register_buffer_or_none("proposal_filters", None)
         self.proposal_filter_trough_offset: int | None = None
+        self.register_buffer_or_none("realignment_filter", None)
+        self.realignment_filter_trough_offset: int | None = None
 
         self._subtracter_generation = 0
         self._subtracters: local = local()
@@ -188,6 +190,10 @@ class SubtractionPeeler(BasePeeler):
         if self.b.proposal_filters is None:
             # hit during the fit pass before we have that gizmo
             proposal = "voltage"
+        realignment = self.p.realignment
+        if realignment.startswith("tpca1_") and self.b.realignment_filter is None:
+            # no filter yet, fall back
+            realignment = "denoiser"
         proposer = make_peak_proposer(
             self.p,
             proposal,
@@ -217,8 +223,11 @@ class SubtractionPeeler(BasePeeler):
             peak_sign=self.p.peak_sign,
             exclusion_time_radius=self.p.temporal_dedup_radius_samples,
             pos_exclusion_time_radius=self.p.positive_temporal_dedup_radius_samples,
-            realign_to_denoiser=self.p.realign_to_denoiser,
-            denoiser_realignment_shift=self.p.denoiser_realignment_shift,
+            realignment=realignment,
+            realignment_shift=self.p.realignment_shift,
+            realignment_filter=self.b.realignment_filter,
+            realignment_filter_trough_offset=self.realignment_filter_trough_offset,
+            dedup_realigned=self.p.dedup_realigned,
             max_iter=self.p.max_iter,
             save_iteration=self.save_iteration,
             save_residnorm_decrease=self.save_residnorm_decrease,
@@ -230,7 +239,7 @@ class SubtractionPeeler(BasePeeler):
 
         if self.save_iteration:
             datasets.append(SpikeDataset("iteration", (), "int16"))
-        if self.p.realign_to_denoiser:
+        if self.p.realignment != "none":
             datasets.append(SpikeDataset("time_shifts", (), "int16"))
         if self.save_residnorm_decrease:
             datasets.append(SpikeDataset("residnorm_decreases", (), "float32"))
@@ -253,6 +262,8 @@ class SubtractionPeeler(BasePeeler):
             self._install_whitener()
         if self.p.detection_proposal in ("tpca", "vq"):
             self._install_proposal_filters()
+        if self.p.realignment.startswith("tpca1_"):
+            self._install_realignment_filter()
         self._subtracter_generation += 1
 
     def _install_whitener(self):
@@ -283,6 +294,16 @@ class SubtractionPeeler(BasePeeler):
         filters = filters.to(self.b.sub_channel_index.device)
         self.set_buffer("proposal_filters", filters)
         self.proposal_filter_trough_offset = trough_offset
+
+    def _install_realignment_filter(self):
+        assert self.featurization_pipeline is not None
+        assert not self.featurization_pipeline.needs_fit()
+        filters, trough_offset = proposal_filters_from_pipeline(
+            self.featurization_pipeline, "tpca", 1
+        )
+        filters = filters[0].to(self.b.sub_channel_index.device)
+        self.set_buffer("realignment_filter", filters)
+        self.realignment_filter_trough_offset = trough_offset
 
     def save_models(self, save_folder: str | Path):
         sub_denoise_pt = Path(save_folder) / "subtraction_denoising_pipeline.pt"

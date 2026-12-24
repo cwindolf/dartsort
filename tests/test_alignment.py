@@ -151,15 +151,15 @@ def test_denoiser_alignment(align_sim, align_templates):
             featurization_pipeline=featurizer,
             waveform_cfg=waveform_cfg,
             p=dartsort.SubtractionConfig(
-                realign_to_denoiser=rtd,
-                denoiser_realignment_shift=3,
+                realignment=realignment,
+                realignment_shift=3,
                 voltage_threshold=15.0,
                 relative_peak_radius_samples=1,
                 temporal_dedup_radius_samples=3,
                 positive_temporal_dedup_radius_samples=0,
             ),
         )
-        for rtd in (False, True)
+        for realignment in ("none", "denoiser")
     ]
     with tempfile.TemporaryDirectory() as tdir:
         tdir = dartsort.ensure_path(tdir)

@@ -16,6 +16,7 @@ from .util.internal_config import (
     RealignStrategy,
     SpikeStorage,
     SplitKmeansppMetric,
+    SubtractionRealignment,
     TemplateSVDMethod,
     TPCADenoiserFitStage,
     WhiteningEstimator,
@@ -323,7 +324,9 @@ class DeveloperConfig(DARTsortUserConfig):
     tpca_denoise_fit: TPCADenoiserFitStage = "peeling"
     first_denoiser_thinning: float = 0.0
     first_denoiser_spatial_dedup_radius: float = 100.0
-    realign_to_denoiser: bool = True
+    realignment: SubtractionRealignment = "denoiser"
+    realignment_shift: int = 5
+    dedup_realigned: bool = False
     use_nn_in_subtraction: bool = True
     whiten_in_subtraction: bool = True
     threshold_before_whitening: float = 10.0
