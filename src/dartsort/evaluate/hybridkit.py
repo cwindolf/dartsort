@@ -199,6 +199,7 @@ def make_hybrid_recording(
     template_simulator_kwargs.setdefault("trough_offset_samples", templates.nbefore)
     template_simulator_kwargs.setdefault("x_align", template_x_align)
     template_simulator_kwargs.setdefault("common_reference", False)
+    template_simulator_kwargs.setdefault("extract_radius", 250.0)
     if templates.probe is not None:
         template_simulator_kwargs.setdefault(
             "source_geom", templates.get_channel_locations()
@@ -249,6 +250,7 @@ def make_hybrid_recording(
         remove_bad_channels=remove_bad_channels,
         template_peak_range=template_peak_range,
         template_x_align=template_simulator_kwargs["x_align"],
+        template_extract_radius=template_simulator_kwargs["extract_radius"],
         template_interp_method=template_simulator.interp_method,
         template_grid_avg_offsets=template_simulator.grid_avg_offsets.tolist(),
         reset_times=reset_times,
