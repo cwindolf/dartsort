@@ -118,6 +118,7 @@ class UNetLinear(nn.Module):
         nonlinearity,
         norm_kind=None,
     ):
+        super().__init__()
         self.blocks_in = nn.ModuleList()
         self.blocks_out = nn.ModuleList()
 
@@ -128,7 +129,7 @@ class UNetLinear(nn.Module):
 
         current_dim = input_dim
         out_dims_in = []
-        for out_dim in half_hidden_dims:
+        for out_dim in in_dims:
             block_layers = []
             block_layers.append(nn.Linear(current_dim, (1 + inner_gated) * out_dim))
             norm = get_norm((1 + inner_gated) * out_dim, norm_kind)
@@ -218,7 +219,7 @@ def get_mlp(
         final_dim = compression_dim
 
     elif res_type == "unet_linear":
-        layers.append(UNetLinear(input_dim, hidden_dims, out_dim, nonlinearity))
+        layers.append(UNetLinear(input_dim, hidden_dims, nonlinearity, norm_kind))
         final_dim = layers[-1].final_dim
 
     elif res_type in ("none", "outer"):
