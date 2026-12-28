@@ -1,5 +1,6 @@
 from queue import Empty, Queue
 from threading import Lock, Thread, local
+from typing import Literal
 
 import h5py
 import numba
@@ -9,6 +10,7 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 
 from ..util import nn_util, spikeio
 from ..util.logging_util import get_logger
+from ..util.muon import MuonWithAuxAdamW
 from ..util.spiketorch import get_relative_index, reindex, spawn_torch_rg
 from ..util.waveform_util import regularize_channel_index
 from .transform_base import BaseWaveformDenoiser
@@ -44,10 +46,10 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
         lr_schedule="CosineAnnealingLR",
         lr_schedule_kwargs=None,
         warmup_epochs=0,
-        warmup_lr=3e-4,
         inference_batch_size=1024,
         optimizer="Adam",
         optimizer_kwargs=None,
+        muon_learning_rate: float | None = None,
         nonlinearity="PReLU",
         scaling="max",
         signal_gates=True,
@@ -56,6 +58,8 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
         conv_fullheight_width_mult=1,
         conv_fullheight_depth=1,
         conv_fullheight_channel_mix=False,
+        architecture: Literal["mlp", "channel_mlp"] = "mlp",
+        channel_embed_dim=64,
     ):
         super().__init__(
             geom=geom,
@@ -77,10 +81,13 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
         self.lr_schedule = lr_schedule
         self.lr_schedule_kwargs = lr_schedule_kwargs
         self.warmup_epochs = warmup_epochs
-        self.warmup_lr = warmup_lr
         self.weight_decay = weight_decay
         self.optimizer = optimizer
         self.optimizer_kwargs = optimizer_kwargs
+        self.muon_learning_rate = muon_learning_rate
+        if optimizer == "MuonWithAuxAdamW":
+            assert muon_learning_rate is not None
+        self.mlp_nets: list[torch.nn.Module] = []
         self.nonlinearity = nonlinearity
         self.scaling = scaling
         self.signal_gates = signal_gates
@@ -96,6 +103,8 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
         self.conv_fullheight_width_mult = conv_fullheight_width_mult
         self.conv_fullheight_depth = conv_fullheight_depth
         self.conv_fullheight_channel_mix = conv_fullheight_channel_mix
+        self.architecture = architecture
+        self.channel_embed_dim = channel_embed_dim
 
         model_channel_index = regularize_channel_index(
             geom=self.geom, channel_index=channel_index, depth_only=pad_depth_only
@@ -147,16 +156,26 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
 
     def get_optimizer(self, params=None, lr=None):
         opt = self.optimizer
-        okw = self.optimizer_kwargs
+        okw = dict(self.optimizer_kwargs or {})
+        if "fused" not in okw and self.fused_opt:
+            okw["fused"] = True
+        if opt == "MuonWithAuxAdamW":
+            params = list(self.parameters() if params is None else params)
+            hidden = [nn_util.hidden_linear_weights(net) for net in self.mlp_nets]
+            hidden = {id(p) for weights in hidden for p in weights}
+            return MuonWithAuxAdamW(
+                [p for p in params if id(p) in hidden],
+                [p for p in params if id(p) not in hidden],
+                muon_lr=self.muon_learning_rate,
+                lr=self.learning_rate if lr is None else lr,
+                weight_decay=self.weight_decay,
+                **okw,
+            )
         if isinstance(opt, str):
             opt = getattr(torch.optim, opt)
         if opt is None:
             opt = torch.optim.AdamW
         assert issubclass(opt, torch.optim.Optimizer)
-        if okw is None:
-            okw = {}
-        if "fused" not in okw and self.fused_opt:
-            okw["fused"] = True
         return opt(
             self.parameters() if params is None else params,
             lr=self.learning_rate if lr is None else lr,
@@ -172,14 +191,17 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
         if isinstance(lr_schedule, str):
             lr_schedule = getattr(torch.optim.lr_scheduler, lr_schedule)
 
-        sched_kw = self.lr_schedule_kwargs or dict(T_max=self.n_epochs)
+        sched_kw = self.lr_schedule_kwargs or dict(
+            T_max=self.n_epochs - self.warmup_epochs
+        )
         assert issubclass(lr_schedule, torch.optim.lr_scheduler.LRScheduler)
         sched = lr_schedule(optimizer, **sched_kw)
 
         if self.warmup_epochs:
-            warmup_factor = self.warmup_lr / self.learning_rate
-            warm_sched = torch.optim.lr_scheduler.LambdaLR(
-                optimizer, lambda _: warmup_factor
+            warm_sched = torch.optim.lr_scheduler.LinearLR(
+                optimizer,
+                start_factor=1 / (self.warmup_epochs + 1),
+                total_iters=self.warmup_epochs,
             )
             sched = torch.optim.lr_scheduler.SequentialLR(
                 optimizer, [warm_sched, sched], milestones=[self.warmup_epochs]
@@ -218,7 +240,32 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
             dim0 = self.svd_projection_rank
         else:
             dim0 = self.spike_length_samples
-        return nn_util.get_waveform_mlp(
+        if self.optimizer == "MuonWithAuxAdamW" and self.architecture == "mlp":
+            assert res_type == "none"
+            assert not self.with_conv_fullheight
+        if self.architecture == "channel_mlp":
+            unsupported = dict(
+                res_type=res_type != "none",
+                log_transform=log_transform,
+                norm_kind=self.norm_kind != "none",
+                channelwise_dropout_p=bool(self.channelwise_dropout_p),
+                with_conv_fullheight=self.with_conv_fullheight,
+            )
+            unsupported = [k for k, v in unsupported.items() if v]
+            assert not unsupported, str(unsupported)
+            net = nn_util.get_channel_mlp(
+                dim0,
+                self.b.model_channel_index.shape[1],
+                hidden_dims,
+                self.channel_embed_dim,
+                output_layer=output_layer,
+                nonlinearity=self.nonlinearity,
+                scaling=self.scaling,
+            )
+            self.mlp_nets.append(net)
+            return net
+        assert self.architecture == "mlp", self.architecture
+        net = nn_util.get_waveform_mlp(
             dim0,
             self.b.model_channel_index.shape[1],
             hidden_dims,
@@ -238,6 +285,8 @@ class BaseMultichannelDenoiser(BaseWaveformDenoiser):
             conv_fullheight_depth=self.conv_fullheight_depth,
             conv_fullheight_channel_mix=self.conv_fullheight_channel_mix,
         )
+        self.mlp_nets.append(net)
+        return net
 
     def to_nn_channels(self, waveforms, channels):
         waveforms = reindex(channels, waveforms, self.relative_index, pad_value=0.0)

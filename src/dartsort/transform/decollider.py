@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, StackDataset, TensorDataset
 
+from ..util import nn_util
 from ..util.internal_config import WaveformConfig
 from ..util.logging_util import get_logger, progrange
 from ..util.multiprocessing_util import handle_negative_jobs
@@ -31,6 +32,8 @@ from .matched_filter_net import (
 )
 
 logger = get_logger(__name__)
+
+CLIP_MEDIAN_WINDOW = 100
 
 
 class Decollider(BaseMultichannelDenoiser):
@@ -69,6 +72,7 @@ class Decollider(BaseMultichannelDenoiser):
         inference_batch_size=1024,
         optimizer="Adam",
         optimizer_kwargs=None,
+        muon_learning_rate=None,
         nonlinearity="PReLU",
         scaling="max",
         signal_gates=True,
@@ -76,8 +80,8 @@ class Decollider(BaseMultichannelDenoiser):
         epoch_size=200 * 256,
         clip_value=None,
         clip_norm=None,
+        clip_median_multiple: float | None = None,
         warmup_epochs=0,
-        warmup_lr=3e-4,
         # my args. todo: port over common ones.
         inference_z_samples=10,
         exz_estimator="n3n",
@@ -115,6 +119,8 @@ class Decollider(BaseMultichannelDenoiser):
         tpca_denoiser_fit_radius: float | None = None,
         tpca_denoiser_centered: bool = False,
         tpca_denoiser_max_waveforms: int = 40_000,
+        architecture="mlp",
+        channel_embed_dim=64,
     ):
         assert exz_estimator in ("n2n", "2n2", "n3n", "3n3")
         assert inference_kind in ("raw", "exz", "exz_fromz", "amortized", "exy_fake")
@@ -146,16 +152,18 @@ class Decollider(BaseMultichannelDenoiser):
             inference_batch_size=inference_batch_size,
             optimizer=optimizer,
             optimizer_kwargs=optimizer_kwargs,
+            muon_learning_rate=muon_learning_rate,
             nonlinearity=nonlinearity,
             scaling=scaling,
             signal_gates=signal_gates,
             step_callback=step_callback,
             epoch_size=epoch_size,
             warmup_epochs=warmup_epochs,
-            warmup_lr=warmup_lr,
             conv_fullheight_width_mult=conv_fullheight_width_mult,
             conv_fullheight_depth=conv_fullheight_depth,
             conv_fullheight_channel_mix=conv_fullheight_channel_mix,
+            architecture=architecture,
+            channel_embed_dim=channel_embed_dim,
         )
         self.queue_chunks = queue_chunks
         self.batches_per_chunk = batches_per_chunk
@@ -177,7 +185,9 @@ class Decollider(BaseMultichannelDenoiser):
         self.cycle_null_alpha = cycle_null_alpha
         self.cycle_kernel_alpha = cycle_kernel_alpha
         self.clip_value = clip_value
+        assert clip_norm is None or clip_median_multiple is None, "not both"
         self.clip_norm = clip_norm
+        self.clip_median_multiple = clip_median_multiple
         self.whiten_loss = whiten_loss
         self.whiten_loss_terms = tuple(whiten_loss_terms)
         self.whiten_loss_temporal = whiten_loss_temporal
@@ -683,6 +693,18 @@ class Decollider(BaseMultichannelDenoiser):
     def clip_parameter_groups(self):
         return [g for g in self.parameter_groups() if g]
 
+    @torch.no_grad()
+    def clip_to_median_norm(self, params, recent_norms):
+        grads = [p.grad for p in params if p.grad is not None]
+        if not grads:
+            return
+        recent_norms.append(nn_util.get_total_norm(grads))
+        del recent_norms[:-CLIP_MEDIAN_WINDOW]
+        assert self.clip_median_multiple is not None
+        median = torch.stack(recent_norms).median()
+        scale = (self.clip_median_multiple * median / recent_norms[-1]).clamp(max=1.0)
+        torch._foreach_mul_(grads, scale)
+
     def parameter_groups(self):
         """(n2n net parameters, inf_net parameters, score net parameters)."""
         inf_params = list(self.inf_net.parameters()) if self.has_inf_net() else []
@@ -948,6 +970,8 @@ class Decollider(BaseMultichannelDenoiser):
         loss = 0.0
         last_val_loss = None
         train_records = []
+        clip_groups = self.clip_parameter_groups()
+        recent_norms = [[] for _ in clip_groups]
 
         with progrange(self.n_epochs, desc="Epochs", unit="epoch") as pbar:
             for epoch in pbar:
@@ -1014,6 +1038,9 @@ class Decollider(BaseMultichannelDenoiser):
                     if self.clip_norm is not None:
                         for group in self.clip_parameter_groups():
                             torch.nn.utils.clip_grad_norm_(group, self.clip_norm)
+                    if self.clip_median_multiple is not None:
+                        for group, norms in zip(clip_groups, recent_norms, strict=True):
+                            self.clip_to_median_norm(group, norms)
                     optimizer.step()
                     if inf_optimizer is not None:
                         inf_optimizer.step()

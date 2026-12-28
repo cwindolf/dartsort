@@ -6,6 +6,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..util.py_util import panic
+from .spiketorch import TORCH_IS_OLD
+
+
+def get_total_norm(tensors):
+    if not TORCH_IS_OLD:
+        return torch.nn.utils.get_total_norm(tensors)
+    norms = [torch.linalg.vector_norm(t) for t in tensors]
+    return torch.linalg.vector_norm(torch.stack(norms))
 
 
 class AttentionBlock(nn.Module):
@@ -385,6 +393,87 @@ def get_waveform_mlp(
     return net
 
 
+def get_channel_mlp(
+    spike_length_samples,
+    n_input_channels,
+    hidden_dims,
+    embed_dim,
+    output_layer="linear",
+    nonlinearity="PReLU",
+    scaling=None,
+):
+    net = ChannelMLP(
+        spike_length_samples,
+        n_input_channels,
+        hidden_dims,
+        embed_dim,
+        output_layer=output_layer,
+        nonlinearity=nonlinearity,
+    )
+    if scaling not in (None, "none"):
+        net = Rescaling(net, scaling, waveform_only=True)
+    return net
+
+
+def hidden_linear_weights(net):
+    linear = [m for m in net.modules() if isinstance(m, (nn.Linear, ChannelLinear))]
+    return [m.weight for m in linear[1:-1]]
+
+
+class ChannelLinear(nn.Module):
+    def __init__(self, n_channels, n_in, n_out):
+        super().__init__()
+        bound = n_in**-0.5
+        weight = torch.empty(n_channels, n_out, n_in).uniform_(-bound, bound)
+        self.weight = nn.Parameter(weight)
+        self.bias = nn.Parameter(torch.empty(n_channels, n_out).uniform_(-bound, bound))
+
+    def forward(self, x):
+        return torch.einsum("nci,coi->nco", x, self.weight) + self.bias
+
+
+class ChannelMLP(nn.Module):
+    def __init__(
+        self,
+        spike_length_samples,
+        n_input_channels,
+        hidden_dims,
+        embed_dim,
+        output_layer="linear",
+        nonlinearity="PReLU",
+    ):
+        super().__init__()
+        if isinstance(nonlinearity, str):
+            nonlinearity = getattr(torch.nn, nonlinearity)
+        if output_layer == "linear":
+            n_values = embed_dim
+        elif output_layer == "gated_linear":
+            n_values = 2 * embed_dim
+        else:
+            panic(output_layer)
+        self.output_layer = output_layer
+
+        self.time_in = ChannelLinear(n_input_channels, spike_length_samples, embed_dim)
+        self.nonlinearity_in = nonlinearity()
+        layers = []
+        width = (embed_dim + 1) * n_input_channels
+        for next_width in hidden_dims:
+            layers += [nn.Linear(width, next_width), nonlinearity()]
+            width = next_width
+        layers.append(nn.Linear(width, n_input_channels * n_values))
+        self.mlp = nn.Sequential(*layers)
+        self.time_out = ChannelLinear(n_input_channels, embed_dim, spike_length_samples)
+
+    def forward(self, inputs):
+        waveforms, masks = inputs
+        x = self.nonlinearity_in(self.time_in(waveforms.mT))
+        x = self.mlp(torch.cat([x.flatten(1), masks.flatten(1)], dim=1))
+        x = x.unflatten(1, (waveforms.shape[2], -1))
+        if self.output_layer == "gated_linear":
+            x = F.glu(x, dim=2)
+        return self.time_out(x).mT
+
+
 class MaskedSetPooling(nn.Module):
     def forward(self, inputs):
         embeddings, mask = inputs
@@ -560,6 +649,8 @@ if hasattr(torch.serialization, "add_safe_globals"):
             ExpTransform,
             LinearResidualBlock,
             UNetLinear,
+            ChannelLinear,
+            ChannelMLP,
             nn.Flatten,
             nn.Linear,
             nn.Conv1d,
