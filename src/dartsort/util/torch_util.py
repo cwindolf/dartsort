@@ -142,7 +142,11 @@ def torch_compile(fn, dynamic=True, fullgraph=True):
     utility functions where the input shapes change all the time.
     """
     # clearly I don't understand what compile does.
-    return torch.jit.script(fn)
+    try:
+        return torch.jit.script(fn)
+    except AttributeError:
+        # jit.script is gone alas
+        return fn
 
     # global _logged_compile_thing
     # if not torch.cuda.is_available():
